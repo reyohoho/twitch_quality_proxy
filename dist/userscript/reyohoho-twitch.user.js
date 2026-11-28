@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ReYohoho Twitch Proxy + VAFT
 // @namespace    https://github.com/reyohoho
-// @version      2.8.0
+// @version      2.8.1
 // @description  Прокси для Twitch с поддержкой 1080p/1440p; опция «Скрыть Audio Only» в настройках плеера
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
@@ -651,6 +651,12 @@
     margin-left: auto;
 }
 
+.reyohoho-playback-note {
+    margin: 8px 12px;
+    font-size: 12px;
+    color: var(--rh-warn);
+}
+
 .reyohoho-proxy-status[data-status="active"] {
     color: var(--rh-ok);
     background: rgba(61, 220, 151, 0.12);
@@ -990,7 +996,7 @@
     color: var(--rh-text);
 }
 
-/* "proxy5 недоступен · поток идёт через proxy4" under the server row */
+/* "proxy5 недоступен · получаем плейлист через proxy4" under the server row */
 .reyohoho-server-fallback {
     display: block;
     margin: -4px 12px 10px;
@@ -1172,7 +1178,7 @@
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.0';
+const VERSION = '2.8.1';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
@@ -1564,7 +1570,7 @@ function providerCheckView(check, channel) {
     return { status: 'ok', text: parts.join(' · ') };
 }
 
-// Notice when the stream doesn't go where the user picked: the picked server
+// Notice when the playlist comes from a different server: the picked server
 // (or, on auto, every ReYohoho one) didn't answer, so name what serves it now.
 // '' = nothing to say. `status` = background proxy status, `current` = provider in use.
 function fallbackNotice(selected, current, status) {
@@ -1573,7 +1579,7 @@ function fallbackNotice(selected, current, status) {
     else if (status === 'active' && current && current !== selected && (selected.id !== 'auto' || current.live)) via = 'через ' + current.label;
     else return '';
     const who = status === 'direct' ? 'Все прокси недоступны' : selected.id === 'auto' ? 'Серверы ReYohoho недоступны' : selected.label + ' недоступен';
-    return who + ' · поток идёт ' + via + (status === 'active' && current.live ? ' · Drops не засчитываются' : '');
+    return who + ' · получаем плейлист ' + via + (status === 'active' && current.live ? ' · Drops не засчитываются' : '');
 }
 
 // Server picker: summary row and list. `state` = callbacks.getProviderState():
@@ -1646,6 +1652,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       <span class="reyohoho-version">v${VERSION}</span>
       <span class="reyohoho-proxy-status" data-status="${proxyStatus.status}">${getStatusText(proxyStatus.status)}</span>
     </div>
+    <p class="reyohoho-playback-note">Через прокси плеер запрашивает только плейлисты. Видео загружается напрямую с Twitch. Если трансляция в России тормозит, обратитесь к своему провайдеру или в РКН.</p>
     <a href="${getSponsorUrl()}" target="_blank" rel="noopener noreferrer" class="reyohoho-sponsor" style="display: ${sponsorDisplay}">
       <span class="reyohoho-sponsor-label">Спонсор</span>
       <span class="reyohoho-sponsor-body">
@@ -1660,11 +1667,11 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
     <div class="reyohoho-group">
       <div class="reyohoho-row">
         <span class="reyohoho-row-text">
-          <span class="reyohoho-row-title">Прокси</span>
-          <span class="reyohoho-row-desc">1080p/1440p и доступ к Twitch через ReYohoho</span>
+          <span class="reyohoho-row-title">Прокси плейлистов</span>
+          <span class="reyohoho-row-desc">Открывает доступ к 1080p и 1440p</span>
         </span>
         <label class="reyohoho-toggle">
-          <input type="checkbox" id="reyohoho-ext-toggle" aria-label="Прокси" ${extensionEnabled ? 'checked' : ''}>
+          <input type="checkbox" id="reyohoho-ext-toggle" aria-label="Прокси плейлистов" ${extensionEnabled ? 'checked' : ''}>
           <span class="reyohoho-toggle-slider"></span>
         </label>
       </div>

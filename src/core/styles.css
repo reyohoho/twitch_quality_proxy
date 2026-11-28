@@ -95,6 +95,12 @@
     margin-left: auto;
 }
 
+.reyohoho-playback-note {
+    margin: 8px 12px;
+    font-size: 12px;
+    color: var(--rh-warn);
+}
+
 .reyohoho-proxy-status[data-status="active"] {
     color: var(--rh-ok);
     background: rgba(61, 220, 151, 0.12);
@@ -434,7 +440,7 @@
     color: var(--rh-text);
 }
 
-/* "proxy5 недоступен · поток идёт через proxy4" under the server row */
+/* "proxy5 недоступен · получаем плейлист через proxy4" under the server row */
 .reyohoho-server-fallback {
     display: block;
     margin: -4px 12px 10px;

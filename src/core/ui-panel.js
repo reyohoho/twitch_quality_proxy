@@ -55,7 +55,7 @@ function providerCheckView(check, channel) {
     return { status: 'ok', text: parts.join(' · ') };
 }
 
-// Notice when the stream doesn't go where the user picked: the picked server
+// Notice when the playlist comes from a different server: the picked server
 // (or, on auto, every ReYohoho one) didn't answer, so name what serves it now.
 // '' = nothing to say. `status` = background proxy status, `current` = provider in use.
 function fallbackNotice(selected, current, status) {
@@ -64,7 +64,7 @@ function fallbackNotice(selected, current, status) {
     else if (status === 'active' && current && current !== selected && (selected.id !== 'auto' || current.live)) via = 'через ' + current.label;
     else return '';
     const who = status === 'direct' ? 'Все прокси недоступны' : selected.id === 'auto' ? 'Серверы ReYohoho недоступны' : selected.label + ' недоступен';
-    return who + ' · поток идёт ' + via + (status === 'active' && current.live ? ' · Drops не засчитываются' : '');
+    return who + ' · получаем плейлист ' + via + (status === 'active' && current.live ? ' · Drops не засчитываются' : '');
 }
 
 // Server picker: summary row and list. `state` = callbacks.getProviderState():
@@ -137,6 +137,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       <span class="reyohoho-version">v${VERSION}</span>
       <span class="reyohoho-proxy-status" data-status="${proxyStatus.status}">${getStatusText(proxyStatus.status)}</span>
     </div>
+    <p class="reyohoho-playback-note">Через прокси плеер запрашивает только плейлисты. Видео загружается напрямую с Twitch. Если трансляция в России тормозит, обратитесь к своему провайдеру или в РКН.</p>
     <a href="${getSponsorUrl()}" target="_blank" rel="noopener noreferrer" class="reyohoho-sponsor" style="display: ${sponsorDisplay}">
       <span class="reyohoho-sponsor-label">Спонсор</span>
       <span class="reyohoho-sponsor-body">
@@ -151,11 +152,11 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
     <div class="reyohoho-group">
       <div class="reyohoho-row">
         <span class="reyohoho-row-text">
-          <span class="reyohoho-row-title">Прокси</span>
-          <span class="reyohoho-row-desc">1080p/1440p и доступ к Twitch через ReYohoho</span>
+          <span class="reyohoho-row-title">Прокси плейлистов</span>
+          <span class="reyohoho-row-desc">Открывает доступ к 1080p и 1440p</span>
         </span>
         <label class="reyohoho-toggle">
-          <input type="checkbox" id="reyohoho-ext-toggle" aria-label="Прокси" ${extensionEnabled ? 'checked' : ''}>
+          <input type="checkbox" id="reyohoho-ext-toggle" aria-label="Прокси плейлистов" ${extensionEnabled ? 'checked' : ''}>
           <span class="reyohoho-toggle-slider"></span>
         </label>
       </div>

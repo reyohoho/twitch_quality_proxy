@@ -74,12 +74,12 @@ const auto = getProxyProvider('auto'), p4 = getProxyProvider('proxy4'), p5 = get
     assert.strictEqual(fallbackNotice(p5, p5, 'active'), '', 'picked server in use');
     assert.strictEqual(fallbackNotice(lumEu, lumEu, 'active'), '', 'picked third-party in use');
     assert.strictEqual(fallbackNotice(p5, undefined, 'checking'), '', 'nothing while checking');
-    assert.strictEqual(fallbackNotice(p5, p4, 'active'), 'proxy5 недоступен · поток идёт через proxy4');
-    assert.strictEqual(fallbackNotice(p5, lumEu, 'active'), 'proxy5 недоступен · поток идёт через Luminous EU · Drops не засчитываются');
-    assert.strictEqual(fallbackNotice(auto, lumEu, 'active'), 'Серверы ReYohoho недоступны · поток идёт через Luminous EU · Drops не засчитываются');
-    assert.strictEqual(fallbackNotice(lumEu, p4, 'active'), 'Luminous EU недоступен · поток идёт через proxy4');
-    assert.strictEqual(fallbackNotice(auto, undefined, 'direct'), 'Все прокси недоступны · поток идёт напрямую через Twitch');
-    assert.strictEqual(fallbackNotice(p5, undefined, 'direct'), 'Все прокси недоступны · поток идёт напрямую через Twitch');
+    assert.strictEqual(fallbackNotice(p5, p4, 'active'), 'proxy5 недоступен · получаем плейлист через proxy4');
+    assert.strictEqual(fallbackNotice(p5, lumEu, 'active'), 'proxy5 недоступен · получаем плейлист через Luminous EU · Drops не засчитываются');
+    assert.strictEqual(fallbackNotice(auto, lumEu, 'active'), 'Серверы ReYohoho недоступны · получаем плейлист через Luminous EU · Drops не засчитываются');
+    assert.strictEqual(fallbackNotice(lumEu, p4, 'active'), 'Luminous EU недоступен · получаем плейлист через proxy4');
+    assert.strictEqual(fallbackNotice(auto, undefined, 'direct'), 'Все прокси недоступны · получаем плейлист напрямую через Twitch');
+    assert.strictEqual(fallbackNotice(p5, undefined, 'direct'), 'Все прокси недоступны · получаем плейлист напрямую через Twitch');
 
     console.log('proxy-selfcheck: ok');
 })().catch((e) => { console.error(e); process.exit(1); });
