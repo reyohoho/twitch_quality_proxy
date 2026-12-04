@@ -122,6 +122,15 @@ function applyTubernetAdState(rootEl, tubernetAdEnabled) {
     }
 }
 
+function setPanelCompact(panel, compact) {
+    const button = panel.querySelector('.reyohoho-panel-toggle');
+    const label = compact ? 'Развернуть ReYohoho' : 'Свернуть ReYohoho';
+    panel.classList.toggle('reyohoho-compact', compact);
+    button.setAttribute('aria-expanded', String(!compact));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+}
+
 function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
     const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
@@ -136,6 +145,10 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       <span class="reyohoho-title">ReYohoho</span>
       <span class="reyohoho-version">v${VERSION}</span>
       <span class="reyohoho-proxy-status" data-status="${proxyStatus.status}">${getStatusText(proxyStatus.status)}</span>
+      <button type="button" class="reyohoho-panel-toggle">
+        <span>Развернуть ReYohoho</span>
+        <svg class="reyohoho-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
     </div>
     <p class="reyohoho-playback-note">Через прокси плеер запрашивает только плейлисты. Видео загружается напрямую с Twitch. Если трансляция в России тормозит, обратитесь к своему провайдеру или в РКН.</p>
     <a href="${getSponsorUrl()}" target="_blank" rel="noopener noreferrer" class="reyohoho-sponsor" style="display: ${sponsorDisplay}">
@@ -223,6 +236,14 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       </a>
     </div>
   `;
+
+    setPanelCompact(panel, callbacks.panelCompact === true);
+    panel.querySelector('.reyohoho-panel-toggle').addEventListener('click', () => {
+        const compact = !panel.classList.contains('reyohoho-compact');
+        setPanelCompact(panel, compact);
+        if (callbacks.onPanelCompactChange) callbacks.onPanelCompactChange(compact);
+        if (!compact && callbacks.onPanelShown) callbacks.onPanelShown();
+    });
 
     // Extension toggle handler
     const extToggle = panel.querySelector('#reyohoho-ext-toggle');
@@ -401,7 +422,7 @@ function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus
 
     const panel = createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled);
     container.insertBefore(panel, container.firstChild);
-    if (callbacks && callbacks.onPanelShown) callbacks.onPanelShown();
+    if (!callbacks.panelCompact && callbacks.onPanelShown) callbacks.onPanelShown();
     return true;
 }
 

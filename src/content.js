@@ -37,6 +37,7 @@
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
+    let panelCompact = false;
     let proxyStatus = { status: 'unknown' };
     // Tubernet sponsor block gate. Fail-closed: starts hidden and is only
     // revealed once the backend explicitly returns ad_enabled=true. A timeout,
@@ -166,8 +167,9 @@
     // Load settings
     async function loadSettings() {
         try {
-            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider']);
+            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact']);
             proxyProviderId = getProxyProvider(result.proxyProvider).id;
+            panelCompact = result.panelCompact === true;
             
             if (typeof result.extensionEnabled === 'boolean') {
                 extensionEnabled = result.extensionEnabled;
@@ -416,6 +418,11 @@
 
     // UI Callbacks
     const callbacks = {
+        get panelCompact() { return panelCompact; },
+        onPanelCompactChange(compact) {
+            panelCompact = compact;
+            storageAdapter.set({ panelCompact }).catch(e => console.warn('[ReYohoho] Could not save panel layout:', e));
+        },
         onExtensionToggle: saveExtensionEnabled,
         onVaftToggle: saveVaftEnabled,
         onIrcProxyToggle: saveIrcProxyEnabled,
@@ -530,6 +537,10 @@
     if (isExtension && api && api.storage && api.storage.onChanged) {
         api.storage.onChanged.addListener((changes, namespace) => {
             if (namespace === 'local') {
+                if (changes.panelCompact) {
+                    panelCompact = changes.panelCompact.newValue === true;
+                    document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => setPanelCompact(panel, panelCompact));
+                }
                 if (changes.extensionEnabled) {
                     extensionEnabled = changes.extensionEnabled.newValue;
                     updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);

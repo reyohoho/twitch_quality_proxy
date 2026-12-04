@@ -182,7 +182,7 @@
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.1';
+const VERSION = '2.8.2';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
@@ -569,6 +569,15 @@ function applyTubernetAdState(rootEl, tubernetAdEnabled) {
     }
 }
 
+function setPanelCompact(panel, compact) {
+    const button = panel.querySelector('.reyohoho-panel-toggle');
+    const label = compact ? 'Развернуть ReYohoho' : 'Свернуть ReYohoho';
+    panel.classList.toggle('reyohoho-compact', compact);
+    button.setAttribute('aria-expanded', String(!compact));
+    button.setAttribute('aria-label', label);
+    button.title = label;
+}
+
 function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
     const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
@@ -583,6 +592,10 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       <span class="reyohoho-title">ReYohoho</span>
       <span class="reyohoho-version">v${VERSION}</span>
       <span class="reyohoho-proxy-status" data-status="${proxyStatus.status}">${getStatusText(proxyStatus.status)}</span>
+      <button type="button" class="reyohoho-panel-toggle">
+        <span>Развернуть ReYohoho</span>
+        <svg class="reyohoho-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
     </div>
     <p class="reyohoho-playback-note">Через прокси плеер запрашивает только плейлисты. Видео загружается напрямую с Twitch. Если трансляция в России тормозит, обратитесь к своему провайдеру или в РКН.</p>
     <a href="${getSponsorUrl()}" target="_blank" rel="noopener noreferrer" class="reyohoho-sponsor" style="display: ${sponsorDisplay}">
@@ -670,6 +683,14 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       </a>
     </div>
   `;
+
+    setPanelCompact(panel, callbacks.panelCompact === true);
+    panel.querySelector('.reyohoho-panel-toggle').addEventListener('click', () => {
+        const compact = !panel.classList.contains('reyohoho-compact');
+        setPanelCompact(panel, compact);
+        if (callbacks.onPanelCompactChange) callbacks.onPanelCompactChange(compact);
+        if (!compact && callbacks.onPanelShown) callbacks.onPanelShown();
+    });
 
     // Extension toggle handler
     const extToggle = panel.querySelector('#reyohoho-ext-toggle');
@@ -848,7 +869,7 @@ function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus
 
     const panel = createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled);
     container.insertBefore(panel, container.firstChild);
-    if (callbacks && callbacks.onPanelShown) callbacks.onPanelShown();
+    if (!callbacks.panelCompact && callbacks.onPanelShown) callbacks.onPanelShown();
     return true;
 }
 
@@ -938,6 +959,7 @@ function startObserver(getState) {
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
+    let panelCompact = false;
     let proxyStatus = { status: 'unknown' };
     // Tubernet sponsor block gate. Fail-closed: starts hidden and is only
     // revealed once the backend explicitly returns ad_enabled=true. A timeout,
@@ -4671,8 +4693,9 @@ function createMediaSequencer(log) {
     // Load settings
     async function loadSettings() {
         try {
-            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider']);
+            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact']);
             proxyProviderId = getProxyProvider(result.proxyProvider).id;
+            panelCompact = result.panelCompact === true;
             
             if (typeof result.extensionEnabled === 'boolean') {
                 extensionEnabled = result.extensionEnabled;
@@ -4921,6 +4944,11 @@ function createMediaSequencer(log) {
 
     // UI Callbacks
     const callbacks = {
+        get panelCompact() { return panelCompact; },
+        onPanelCompactChange(compact) {
+            panelCompact = compact;
+            storageAdapter.set({ panelCompact }).catch(e => console.warn('[ReYohoho] Could not save panel layout:', e));
+        },
         onExtensionToggle: saveExtensionEnabled,
         onVaftToggle: saveVaftEnabled,
         onIrcProxyToggle: saveIrcProxyEnabled,
@@ -5035,6 +5063,10 @@ function createMediaSequencer(log) {
     if (isExtension && api && api.storage && api.storage.onChanged) {
         api.storage.onChanged.addListener((changes, namespace) => {
             if (namespace === 'local') {
+                if (changes.panelCompact) {
+                    panelCompact = changes.panelCompact.newValue === true;
+                    document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => setPanelCompact(panel, panelCompact));
+                }
                 if (changes.extensionEnabled) {
                     extensionEnabled = changes.extensionEnabled.newValue;
                     updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);

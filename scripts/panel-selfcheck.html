@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Compact panel self-check</title>
+<link rel="stylesheet" href="../src/core/styles.css">
+<main data-a-target="player-settings-menu" style="width: 280px"></main>
+<output></output>
+<script src="../src/core/constants.js"></script>
+<script src="../src/core/ui-panel.js"></script>
+<script>
+    const menu = document.querySelector('main');
+    const callbacks = {
+        panelCompact: false,
+        onPanelCompactChange(compact) { this.panelCompact = compact; }
+    };
+    function openMenu() {
+        menu.replaceChildren();
+        injectIntoElement(menu, true, false, { status: 'active' }, callbacks, {}, false, false);
+        return menu.querySelector('.reyohoho-panel-toggle');
+    }
+    function visibleControls() {
+        return Array.from(menu.querySelectorAll('button, a, input')).filter(el => el.getClientRects().length);
+    }
+    function check(ok, message) {
+        if (!ok) throw new Error(message);
+    }
+    let button = openMenu();
+    check(button.getAttribute('aria-expanded') === 'true', 'Expanded on first use');
+    button.click();
+    check(visibleControls().length === 1 && visibleControls()[0] === button, 'Only the expand button without a sponsor');
+    applyTubernetAdState(menu, true);
+    check(visibleControls().length === 2 && visibleControls().includes(menu.querySelector('.reyohoho-sponsor')), 'Sponsor can appear while compact');
+    button = openMenu();
+    check(button.getAttribute('aria-expanded') === 'false', 'Compact on reopen');
+    button.click();
+    check(menu.querySelector('.reyohoho-playback-note').getClientRects().length, 'Playback notice restored');
+    check(menu.querySelector('#reyohoho-ext-toggle').checked, 'Proxy setting preserved');
+    document.querySelector('output').textContent = 'OK';
+</script>
+</html>
