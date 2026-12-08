@@ -460,13 +460,21 @@ for (const replacement of ['video', 'player']) {
 for (const disabled of [false, true]) {
     const h = harness(); h.normally(); h.advance(9000);
     h.rewind();
-    h.ctx.document.emit('canplay', h.video);
-    h.advance(5000);
-    assert.strictEqual(h.video.muted, true, 'defer audio cleanup rather than override active RTE rewind');
+    // RTE copies native mute into the VOD, then mirrors native volumechange events.
+    h.rte.vod.muted = h.video.muted;
+    let muted = h.video.muted;
+    Object.defineProperty(h.video, 'muted', {
+        get: () => muted,
+        set(value) { muted = value; h.rte.vod.muted = value; }
+    });
+    h.video.volume = 0;
     if (disabled) h.saved.set('reyohoho_stable_live', 'false');
-    h.rte.vod.visible = false;
-    h.advance(1000);
-    assert.strictEqual(h.video.muted, false, 'undo our temporary mute after rewind, even if recovery was disabled');
+    h.advance(5000);
+    assert.strictEqual(h.video.muted, false, 'undo our own temporary mute even during rewind or after disabling recovery');
+    assert.strictEqual(h.rte.vod.muted, false, 'RTE must not inherit a temporary mute for the whole rewind');
+    assert.strictEqual(h.video.volume, 0, 'RTE native background video remains silent');
+    assert.strictEqual(h.saved.get('volume'), '0.7', 'do not persist RTE temporary zero volume');
+    assert.strictEqual(h.ctx.document.listeners.get('volumechange').size, 0, 'audio cleanup has no long-lived owner');
     assert.strictEqual(h.reloads.length, 1);
 }
 {
@@ -483,11 +491,12 @@ for (const disabled of [false, true]) {
 // A later mute choice transfers audio ownership away from our temporary pre-mute.
 {
     const h = harness(); h.normally(); h.advance(9000);
-    h.rewind(); h.advance(30000);
+    h.rewind(); h.advance(1000);
     h.video.muted = false; h.ctx.document.emit('volumechange', h.video);
     h.video.muted = true; h.ctx.document.emit('volumechange', h.video);
+    h.advance(5000);
     h.rte.vod.visible = false; h.advance(1000);
-    assert.strictEqual(h.video.muted, true, 'deferred cleanup must preserve a later user mute');
+    assert.strictEqual(h.video.muted, true, 'temporary-mute cleanup must preserve a later user mute');
     assert.strictEqual(h.ctx.document.listeners.get('volumechange').size, 0, 'release audio ownership listener');
 }
 {
@@ -497,9 +506,10 @@ for (const disabled of [false, true]) {
         isConnected: true, buffered: { length: 0 }, closest: h.video.closest
     });
     h.player.getHTMLVideoElement = () => next;
-    h.rewind(); h.ctx.document.emit('canplay', next);
+    h.rewind(); h.advance(1000);
     next.muted = false; h.ctx.document.emit('volumechange', next);
     next.muted = true; h.ctx.document.emit('volumechange', next);
+    h.advance(5000);
     h.rte.vod.visible = false; h.advance(1000);
     assert.strictEqual(next.muted, true, 'respect later mute on the replacement video');
     assert.strictEqual(h.video.muted, false, 'still undo our pre-mute on the original connected video');

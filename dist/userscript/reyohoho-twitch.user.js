@@ -649,7 +649,6 @@
 
     let observedVideo = null, observedPlayer = null, userPauseIntent = false;
     let externalUntil = 0, externalResetPending = false, rteSuspended = false, rteBusySince = 0;
-    let deferredAudioRestore = null;
     let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
     let recoveryTimes = [], everPlayed = false, lastChannel = null;
     let neverStartedRecoveries = 0, channelUnavailable = false;
@@ -792,13 +791,6 @@
         let done = false, unmuteCurrent = wasUnmuted, unmuteOriginal = wasUnmuted;
         const restore = () => {
             if (done) return;
-            try {
-                if ((unmuteCurrent || unmuteOriginal) && channelKey() === channel && isRteRewinding(context().video)) {
-                    deferredAudioRestore = restore;
-                    return;
-                }
-            } catch (_) {}
-            if (deferredAudioRestore === restore) deferredAudioRestore = null;
             done = true;
             document.removeEventListener('canplay', listener, true);
             document.removeEventListener('playing', listener, true);
@@ -840,7 +832,6 @@
 
     setInterval(() => {
         try {
-            deferredAudioRestore?.();
             if (!enabled()) { frozenSince = 0; return; }
             const now = Date.now(), c = context();
             if (!c.player || !c.video || c.ps.state?.props?.content?.type !== 'live') {
