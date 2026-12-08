@@ -11,7 +11,8 @@
     const menu = document.querySelector('main');
     const callbacks = {
         panelCompact: false,
-        onPanelCompactChange(compact) { this.panelCompact = compact; }
+        onPanelCompactChange(compact) { this.panelCompact = compact; },
+        onStableLiveToggle(enabled) { window.stableLiveChanged = enabled; }
     };
     function openMenu() {
         menu.replaceChildren();
@@ -35,6 +36,16 @@
     button.click();
     check(menu.querySelector('.reyohoho-playback-note').getClientRects().length, 'Playback notice restored');
     check(menu.querySelector('#reyohoho-ext-toggle').checked, 'Proxy setting preserved');
+    const stableToggle = menu.querySelector('#reyohoho-stable-live-toggle');
+    check(!stableToggle.checked, 'Stable live defaults off');
+    stableToggle.click();
+    check(window.stableLiveChanged === true, 'Stable live callback');
+    updateAllPanels(undefined, undefined, undefined, undefined, undefined, undefined, true);
+    updateAllPanels(true, false, { status: 'active' });
+    check(stableToggle.checked, 'Partial updates preserve stable live');
+    menu.replaceChildren();
+    injectIntoElement(menu, true, false, { status: 'active' }, callbacks, {}, false, false, true);
+    check(menu.querySelector('#reyohoho-stable-live-toggle').checked, 'Stable live on reopen');
     document.querySelector('output').textContent = 'OK';
 </script>
 </html>

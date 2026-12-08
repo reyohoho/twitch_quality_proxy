@@ -9,7 +9,7 @@
     "build:firefox": "node scripts/build.js firefox",
     "build:chromium": "node scripts/build.js chromium",
     "build:userscript": "node scripts/build.js userscript",
-    "test": "node scripts/vaft-selfcheck.js && node scripts/proxy-selfcheck.js"
+    "test": "node scripts/vaft-selfcheck.js && node scripts/proxy-selfcheck.js && node scripts/live-stability-selfcheck.js && node scripts/live-worker-selfcheck.js && node scripts/player-recovery-selfcheck.js"
   },
   "repository": {
     "type": "git",
@@ -26,6 +26,6 @@
     "userscript"
   ],
   "engines": {
-    "node": ">=14.0.0"
+    "node": ">=20.3.0"
   }
 }

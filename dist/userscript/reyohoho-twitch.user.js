@@ -168,9 +168,10 @@
     // ============================================
     const originalWorker = window.Worker;
     window.Worker = function (scriptURL, options) {
+        if (!new.target) throw new TypeError('Worker requires new');
         // Skip if extension is disabled
         if (!extensionEnabled) {
-            return new originalWorker(scriptURL, options);
+            return Reflect.construct(originalWorker, [scriptURL, options], new.target);
         }
 
         console.log('[ReYohoho] Intercepting Worker creation:', scriptURL);
@@ -269,13 +270,11 @@
                 })();
             `;
 
-            workerCode = proxyCode + '\n' + workerCode;
-
-            const blob = new Blob([workerCode], { type: 'application/javascript' });
+            const blob = createWorkerScriptBlob(workerCode, proxyCode);
             const newBlobURL = URL.createObjectURL(blob);
 
             console.log('[ReYohoho] Created patched worker with proxy hooks');
-            const worker = new originalWorker(newBlobURL, options);
+            const worker = Reflect.construct(originalWorker, [newBlobURL, options], new.target);
 
             // Listen for intercept messages from worker
             worker.addEventListener('message', function (e) {
@@ -287,8 +286,13 @@
             return worker;
         }
 
-        return new originalWorker(scriptURL, options);
+        return Reflect.construct(originalWorker, [scriptURL, options], new.target);
     };
+
+    // Keep our proxy wrapper in VAFT's compatible constructor chain.
+    Object.setPrototypeOf(window.Worker, originalWorker);
+    window.Worker.prototype = originalWorker.prototype;
+    Object.defineProperty(window.Worker, 'toString', { value: () => 'function Worker() { [native code] }' });
 
     // ============================================
     // INTERCEPT NOTIFICATION
@@ -549,6 +553,581 @@
 
     console.log('[ReYohoho] IRC WebSocket wrapper installed');
 })();
+
+
+// General live-player recovery, active with either VAFT or Stable Live.
+(function installPlayerRecovery() {
+    'use strict';
+    function extensionEnabled() {
+        try { return localStorage.getItem('reyohoho_enabled') !== 'false'; }
+        catch (_) { return false; }
+    }
+    function enabled() {
+        try {
+            return extensionEnabled() && (localStorage.getItem('reyohoho_vaft_enabled') === 'true'
+                || localStorage.getItem('reyohoho_stable_live') === 'true');
+        } catch (_) { return false; }
+    }
+    // Settings may be restored asynchronously; stay idle until either mode is enabled.
+    if (!extensionEnabled() || window.__reyohohoPlayerRecovery) return;
+    try {
+        const nested = window.frameElement !== null;
+        const embed = /^(?:player|embed)\.twitch\.tv$/.test(location.hostname) || location.pathname.startsWith('/embed/');
+        if (nested && !embed) return;
+        if (location.hostname === 'clips.twitch.tv' || /^\/[^/]+\/clip\//.test(location.pathname)) return;
+        if (localStorage.getItem('reyohoho_stall_watchdog') === 'false') return;
+    } catch (_) { return; }
+
+    let verbose = true, hardReload = true, stallSeconds = 8, initialSeconds = 18;
+    try {
+        verbose = localStorage.getItem('reyohoho_stall_verbose') !== 'false';
+        hardReload = localStorage.getItem('reyohoho_stall_hard') !== 'false';
+        const steady = parseInt(localStorage.getItem('reyohoho_stall_seconds'), 10);
+        const initial = parseInt(localStorage.getItem('reyohoho_stall_initial_seconds'), 10);
+        if (steady >= 2) stallSeconds = steady;
+        if (initial >= 5) initialSeconds = initial;
+    } catch (_) {}
+    const COOLDOWN_MS = 15000;
+    const recovery = window.__reyohohoPlayerRecovery = {
+        lastReloadAt: 0,
+        lastWatchdogReloadAt: 0,
+        ignorePauseUntil: 0,
+        vaft: null,
+        canReload(source) {
+            const last = source === 'vaft' ? this.lastWatchdogReloadAt : this.lastReloadAt;
+            return enabled() && (!last || Date.now() - last >= COOLDOWN_MS);
+        },
+        noteReload(source) {
+            this.lastReloadAt = Date.now();
+            this.ignorePauseUntil = this.lastReloadAt + 2000;
+            frozenSince = 0;
+            lastTime = -1;
+            if (source === 'watchdog') this.lastWatchdogReloadAt = this.lastReloadAt;
+            const state = this.vaft?.state;
+            if (state) {
+                state.lastReloadAt = this.lastReloadAt;
+                state.weJustPaused = this.lastReloadAt;
+                state.userPauseIntent = false;
+                state.loggedPauseIntent = false;
+                state.adStallStartAt = 0;
+            }
+        }
+    };
+
+    // Same named/structural player matches as VAFT, without depending on its closure.
+    function findPlayerAndState() {
+        const root = document.querySelector('#root');
+        if (!root) return null;
+        const key = Object.keys(root).find(k => k.startsWith('__reactContainer') || k.startsWith('__reactFiber'));
+        const container = root._reactRootContainer?._internalRoot?.current || root[key];
+        const fiber = container?.current || container;
+        if (!fiber) return null;
+        function find(match) {
+            const nodes = [fiber];
+            // shortcut: cap private React-tree traversal; fail closed if Twitch grows past this bound.
+            for (let count = 0; nodes.length && count < 50000; count++) {
+                const node = nodes.pop();
+                if (node.stateNode && match(node.stateNode)) return node.stateNode;
+                if (node.sibling) nodes.push(node.sibling);
+                if (node.child) nodes.push(node.child);
+            }
+            return null;
+        }
+        const owner = find(node => node.setPlayerActive && node.props?.mediaPlayerInstance);
+        let player = owner?.props.mediaPlayerInstance;
+        if (player?.playerInstance) player = player.playerInstance;
+        player ||= find(node => node.getHTMLVideoElement && node.getBufferDuration && node.core?.state);
+        const state = find(node => node.setSrc && node.setInitialPlaybackSettings)
+            || find(node => node.setSrc && node.setStreamManagerNode && !node.getHTMLVideoElement)
+            || find(node => node.state?.videoPlayerInstance?.playerMode !== undefined)?.state.videoPlayerInstance;
+        return player && state ? { player, state } : null;
+    }
+
+    let observedVideo = null, userPauseIntent = false;
+    let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
+    let recoveryTimes = [], everPlayed = false, lastChannel = null;
+    let neverStartedRecoveries = 0, channelUnavailable = false;
+    function onPause() {
+        const ownPause = Date.now() < recovery.ignorePauseUntil;
+        const vaftPause = recovery.vaft?.state.weJustPaused;
+        if (!ownPause && (!vaftPause || Date.now() - vaftPause > 2000)) userPauseIntent = true;
+    }
+    function onPlay() { userPauseIntent = false; }
+    function observe(video) {
+        if (video === observedVideo) return;
+        if (observedVideo) {
+            observedVideo.removeEventListener('pause', onPause);
+            observedVideo.removeEventListener('play', onPlay);
+        }
+        observedVideo = video;
+        userPauseIntent = !!(video?.paused && video.readyState >= 2 && Date.now() >= recovery.ignorePauseUntil);
+        lastTime = -1;
+        frozenSince = 0;
+        if (video) {
+            video.addEventListener('pause', onPause);
+            video.addEventListener('play', onPlay);
+        }
+    }
+    function context() {
+        let ps = recovery.vaft?.getPlayerAndState();
+        if (!ps?.player || !ps?.state) ps = findPlayerAndState();
+        const player = ps?.player;
+        const candidate = player?.getHTMLVideoElement?.();
+        const video = candidate?.isConnected === false ? null : candidate || null;
+        observe(video);
+        return { ps, player, video };
+    }
+    function channelKey() { return (location.pathname || '').split('/')[1]?.toLowerCase() || null; }
+    function isOffline() {
+        return !!document.querySelector('#offline-channel-main-content, [data-a-target="player-overlay-offline"], [data-test-selector="offline-channel"]');
+    }
+    function isUserPaused(video) {
+        return video.paused && (userPauseIntent || recovery.vaft?.state.userPauseIntent);
+    }
+    function snapshot(reason, c) {
+        if (!verbose) return;
+        const video = c.video;
+        const end = video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0;
+        console.log('[ReYohoho WD] ' + reason + ' | t=' + video.currentTime.toFixed(2)
+            + ' ahead=' + (end - video.currentTime).toFixed(2) + ' paused=' + video.paused
+            + ' readyState=' + video.readyState + ' hidden=' + document.hidden);
+    }
+    function preserveSettings(c) {
+        try {
+            const player = c.player, video = c.video;
+            const group = player.getQuality?.()?.group || player.core?.state?.quality?.group;
+            if (group && player.isAutoQualityMode?.() === false && !localStorage.getItem('video-quality')) {
+                localStorage.setItem('video-quality', JSON.stringify({ default: group }));
+            }
+            localStorage.setItem('video-muted', JSON.stringify({ default: video.muted }));
+            localStorage.setItem('volume', String(player.getVolume?.() ?? video.volume));
+        } catch (_) {}
+    }
+    function recover(c) {
+        const now = Date.now();
+        if (!c.ps?.state?.setSrc || !recovery.canReload('watchdog')) return;
+        recoveryTimes = recoveryTimes.filter(t => now - t < 5 * 60 * 1000);
+        if (recoveryTimes.length >= 6) return;
+        if (!everPlayed && neverStartedRecoveries >= 1) {
+            channelUnavailable = true;
+            return;
+        }
+        recoveryTimes.push(now);
+        lastRecoveryAt = now;
+        if (!everPlayed) neverStartedRecoveries++;
+        snapshot('RECOVERY ' + (hardReload ? 'hard' : 'soft') + ' reload', c);
+        userPauseIntent = false;
+        preserveSettings(c);
+        recovery.noteReload('watchdog');
+        const video = c.video, wasUnmuted = !video.muted, channel = channelKey();
+        let done = false;
+        const restore = () => {
+            if (done) return;
+            done = true;
+            document.removeEventListener('canplay', listener, true);
+            document.removeEventListener('playing', listener, true);
+            document.removeEventListener('loadeddata', listener, true);
+            if (channelKey() !== channel) return;
+            try {
+                const current = context().video;
+                if (current && wasUnmuted) current.muted = false;
+            } catch (_) {}
+        };
+        const listener = event => {
+            if (event.target === context().video) restore();
+        };
+        if (wasUnmuted) {
+            video.muted = true;
+            document.addEventListener('canplay', listener, true);
+            document.addEventListener('playing', listener, true);
+            document.addEventListener('loadeddata', listener, true);
+            setTimeout(restore, 4000);
+        }
+        try {
+            c.ps.state.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: true });
+            c.player.play()?.catch?.(() => {});
+        } catch (error) {
+            restore();
+            console.warn('[ReYohoho WD] recovery error:', error);
+        }
+    }
+
+    setInterval(() => {
+        try {
+            if (!enabled()) { frozenSince = 0; return; }
+            const now = Date.now(), c = context();
+            if (!c.player || !c.video || c.ps.state?.props?.content?.type !== 'live') {
+                lastTime = -1;
+                frozenSince = 0;
+                return;
+            }
+            const channel = channelKey();
+            if (channel !== lastChannel) {
+                lastChannel = channel;
+                everPlayed = false;
+                frozenSince = 0;
+                lastTime = -1;
+                neverStartedRecoveries = 0;
+                channelUnavailable = false;
+            }
+            const video = c.video, time = video.currentTime;
+            const end = video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0;
+            const advancing = lastTime >= 0 && Math.abs(time - lastTime) > 0.05;
+            lastTime = time;
+            if (advancing || video.ended) {
+                if (advancing) {
+                    everPlayed = true;
+                    neverStartedRecoveries = 0;
+                    channelUnavailable = false;
+                }
+                frozenSince = 0;
+                return;
+            }
+            const deadAfterReload = !everPlayed && neverStartedRecoveries >= 1 && lastRecoveryAt
+                && now - lastRecoveryAt >= 8000 && c.player.getState?.() === 'Idle'
+                && video.readyState === 0 && video.buffered.length === 0;
+            if (channelUnavailable || isOffline() || deadAfterReload) {
+                channelUnavailable = true;
+                frozenSince = 0;
+                return;
+            }
+            if (isUserPaused(video) || document.hidden || navigator.onLine === false || end - time >= 1.5) {
+                frozenSince = 0;
+                return;
+            }
+            if (!frozenSince) { frozenSince = now; snapshot('freeze start (buffer drained)', c); }
+            const vaft = recovery.vaft;
+            const settling = !everPlayed || vaft?.state.inAdBreak || vaft?.isStripping()
+                || (recovery.lastReloadAt && now - recovery.lastReloadAt < 20000);
+            const threshold = settling ? initialSeconds : stallSeconds;
+            if (verbose && now - lastLogAt >= 2000) {
+                lastLogAt = now;
+                snapshot('frozen ' + ((now - frozenSince) / 1000).toFixed(1) + 's (need ' + threshold + 's)', c);
+            }
+            if (now - frozenSince >= threshold * 1000 && recovery.canReload('watchdog')) {
+                frozenSince = 0;
+                recover(c);
+            }
+        } catch (error) {
+            frozenSince = 0;
+            lastTime = -1;
+            if (verbose) console.warn('[ReYohoho WD] observation unavailable:', error);
+        }
+    }, 1000);
+    console.log('[ReYohoho WD] watchdog ready for VAFT / Stable Live (stall=' + stallSeconds + 's)');
+})();
+
+
+// Shared by the page and its player Worker; keep the factory self-contained for toString().
+function createStableLiveFetch(realFetch) {
+    const IDLE_MS = 1000;
+    const DEADLINE_MS = 8000;
+    const MAX_BYTES = 16 * 1024 * 1024;
+    const TTL_MS = 60000;
+    const variants = new Map();
+    const segments = new Map();
+    let buffering = 0;
+    let hedges = 0;
+
+    function remember(map, url, limit) {
+        map.delete(url);
+        map.set(url, Date.now());
+        while (map.size > limit) map.delete(map.keys().next().value);
+    }
+    function fresh(map, url) {
+        const at = map.get(url);
+        if (at === undefined) return false;
+        if (Date.now() - at < TTL_MS) return true;
+        map.delete(url);
+        return false;
+    }
+    function cdn(url) {
+        return url.protocol === 'https:' && url.hostname.endsWith('.ttvnw.net');
+    }
+    function liveMaster(url) {
+        return url.hostname === 'usher.ttvnw.net' && /^\/api\/(?:v[12]\/)?channel\/hls\/[^/]+\.m3u8$/.test(url.pathname);
+    }
+    function resolve(uri, base) {
+        try {
+            const url = new URL(uri.trim(), base);
+            return cdn(url) ? url.href : null;
+        } catch (_) { return null; }
+    }
+    function cancel(body) {
+        if (body) body.cancel().catch(() => {});
+    }
+    function withText(response, text) {
+        const headers = new Headers(response.headers);
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        // A constructed Response loses the final URL, including the base for relative URIs.
+        function metadata(copy) {
+            for (const key of ['url', 'redirected', 'type']) {
+                Object.defineProperty(copy, key, { value: response[key], configurable: true });
+            }
+            Object.defineProperty(copy, 'clone', {
+                value: function () { return metadata(Response.prototype.clone.call(this)); }
+            });
+            return copy;
+        }
+        return metadata(new Response(text, { status: response.status, statusText: response.statusText, headers }));
+    }
+    async function playlist(request, url) {
+        const response = await realFetch(request);
+        if (response.status !== 200 || !response.body || response.type === 'opaque') return response;
+        const reader = response.clone().body.getReader();
+        let timer;
+        const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(null), IDLE_MS); });
+        let text = '', bytes = 0;
+        const decoder = new TextDecoder();
+        try {
+            while (true) {
+                const chunk = await Promise.race([reader.read(), deadline]);
+                if (!chunk) {
+                    cancel(reader);
+                    return response;
+                }
+                const { done, value } = chunk;
+                if (done) break;
+                bytes += value.byteLength;
+                if (bytes > 512 * 1024) {
+                    cancel(reader);
+                    return response;
+                }
+                text += decoder.decode(value, { stream: true });
+            }
+            text += decoder.decode();
+        } catch (error) {
+            cancel(reader);
+            if (request.signal.aborted) throw error;
+            return response;
+        } finally {
+            clearTimeout(timer);
+            reader.releaseLock();
+        }
+        if (!text.startsWith('#EXTM3U') || /^#EXT-X-(?:ENDLIST|PLAYLIST-TYPE|PART(?:-INF)?):?/m.test(text)) return response;
+        const base = response.url || url.href;
+        const lines = text.split(/\r?\n/);
+        if (liveMaster(url) && text.includes('#EXT-X-STREAM-INF:')) {
+            for (let i = 0; i < lines.length; i++) {
+                const uri = lines[i].startsWith('#EXT-X-STREAM-INF:') ? lines[i + 1]
+                    : lines[i].startsWith('#EXT-X-MEDIA:') ? (lines[i].match(/URI="([^"]+)"/) || [])[1] : null;
+                const target = uri && resolve(uri, base);
+                if (target) remember(variants, target, 64);
+            }
+            return response;
+        }
+        const isLive = fresh(variants, url.href) || /^#EXT-X-TWITCH-(?:LIVE-SEQUENCE|ELAPSED-SECS):/m.test(text);
+        if (!isLive || !text.includes('#EXTINF:') || text.includes('#EXT-X-BYTERANGE:')) return response;
+        for (let i = 0; i < lines.length; i++) {
+            if (!lines[i].startsWith('#EXTINF:')) continue;
+            let j = i + 1;
+            while (j < lines.length && (!lines[j] || lines[j].startsWith('#'))) j++;
+            const target = lines[j] && resolve(lines[j], base);
+            if (target) remember(segments, target, 256);
+        }
+        const filtered = lines.filter(line => !/^#EXT-X-TWITCH-PREFETCH(?::|-DISCONTINUITY(?:$|:))/.test(line));
+        if (filtered.length === lines.length) return response;
+        cancel(response.body);
+        return withText(response, filtered.join('\n'));
+    }
+
+    function loadSegment(request) {
+        buffering++;
+        return new Promise((resolveLoad, rejectLoad) => {
+            const attempts = [];
+            let settled = false, hedgeStarted = false, lastError;
+            const abortError = () => request.signal.reason || new DOMException('Aborted', 'AbortError');
+            const deadline = setTimeout(() => finish(null, new DOMException('Segment load timed out', 'TimeoutError')), DEADLINE_MS);
+            const onAbort = () => finish(null, abortError());
+            request.signal.addEventListener('abort', onAbort, { once: true });
+
+            function releaseHedge(attempt) {
+                if (attempt.hedge) {
+                    attempt.hedge = false;
+                    hedges--;
+                }
+            }
+            function stop(attempt) {
+                clearTimeout(attempt.timer);
+                attempt.controller.abort();
+                cancel(attempt.reader);
+                cancel(attempt.response && attempt.response.body);
+                releaseHedge(attempt);
+            }
+            function finish(winner, error) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(deadline);
+                request.signal.removeEventListener('abort', onAbort);
+                buffering--;
+                for (const attempt of attempts) {
+                    clearTimeout(attempt.timer);
+                    if (attempt !== winner) stop(attempt);
+                    else releaseHedge(attempt);
+                }
+                if (!winner) rejectLoad(error);
+                else resolveLoad(winner.response);
+            }
+            function arm(attempt) {
+                clearTimeout(attempt.timer);
+                if (settled || hedgeStarted) return;
+                attempt.timer = setTimeout(() => {
+                    if (settled || hedgeStarted) return;
+                    if (hedges < 1) {
+                        hedgeStarted = true;
+                        hedges++;
+                        launch(true);
+                    } else arm(attempt);
+                }, IDLE_MS);
+            }
+            async function launch(isHedge) {
+                const attempt = { controller: new AbortController(), reader: null, response: null, timer: null, done: false, hedge: isHedge };
+                attempts.push(attempt);
+                try {
+                    const options = { signal: AbortSignal.any([request.signal, attempt.controller.signal]) };
+                    if (isHedge) options.cache = 'no-store';
+                    arm(attempt);
+                    const response = await realFetch(new Request(request, options));
+                    attempt.response = response;
+                    if (settled) { stop(attempt); return; }
+                    if (response.status !== 200) {
+                        if (!isHedge) { finish(attempt); return; }
+                        throw new TypeError('Hedged segment HTTP error');
+                    }
+                    const length = Number(response.headers.get('content-length'));
+                    const encoding = response.headers.get('content-encoding');
+                    if (!response.body || response.type === 'opaque' || response.headers.has('content-range')
+                        || (encoding && encoding !== 'identity') || length > MAX_BYTES) {
+                        if (isHedge) throw new TypeError('Unsupported hedged segment response');
+                        finish(attempt);
+                        return;
+                    }
+                    const reader = response.clone().body.getReader();
+                    attempt.reader = reader;
+                    let bytes = 0;
+                    while (true) {
+                        arm(attempt);
+                        const { done, value } = await reader.read();
+                        if (settled) return;
+                        if (done) {
+                            if (bytes === 0 || (length > 0 && bytes !== length)) throw new TypeError('Empty or truncated segment');
+                            reader.releaseLock();
+                            attempt.reader = null;
+                            finish(attempt);
+                            return;
+                        }
+                        bytes += value.byteLength;
+                        if (bytes >= MAX_BYTES) {
+                            // shortcut: tee queues may exceed the cap by one browser chunk; stream oversized segments without hedging.
+                            cancel(reader);
+                            attempt.reader = null;
+                            finish(attempt);
+                            return;
+                        }
+                    }
+                } catch (error) {
+                    if (settled) return;
+                    attempt.done = true;
+                    lastError = error;
+                    stop(attempt);
+                    if (attempts.every(a => a.done)) finish(null, request.signal.aborted ? abortError() : lastError);
+                }
+            }
+            if (request.signal.aborted) onAbort();
+            else launch(false);
+        });
+    }
+
+    return function stableLiveFetch(input, init) {
+        let request, url, method;
+        try {
+            method = ((init && init.method) || (input instanceof Request && input.method) || 'GET').toUpperCase();
+            if (method === 'GET') url = new URL(input instanceof Request ? input.url : input);
+        } catch (_) { return realFetch(input, init); }
+        if (method !== 'GET' || !cdn(url)) return realFetch(input, init);
+        try { request = new Request(input, init); }
+        catch (_) { return realFetch(input, init); }
+        if (request.method !== 'GET' || !cdn(url) || request.signal.aborted || request.headers.has('range')) return realFetch(input, init);
+        if (fresh(segments, url.href)) {
+            if (buffering < 2 && typeof ReadableStream !== 'undefined'
+                && typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return loadSegment(request);
+            return realFetch(input, init);
+        }
+        if (typeof ReadableStream !== 'undefined' && (liveMaster(url) || fresh(variants, url.href)
+            || /\.m3u8$/.test(url.pathname) || (/\/playlist\//.test(url.pathname)
+                && !/\.(?:ts|mp4|m4s|aac|vtt)$/.test(url.pathname)))) return playlist(request, url);
+        return realFetch(input, init);
+    };
+}
+
+// Insert after the directive prologue, otherwise an original "use strict" stops being a directive.
+function createWorkerScriptBlob(source, prefix) {
+    const trivia = /^(?:\s|\/\/[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/;
+    let end = source.startsWith('#!') ? (source.indexOf('\n') + 1 || source.length) : 0;
+    while (true) {
+        const start = end + source.slice(end).match(trivia)[0].length;
+        const literal = source.slice(start).match(/^(?:"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*')/);
+        if (!literal) break;
+        const after = start + literal[0].length;
+        const gap = source.slice(after).match(trivia)[0];
+        const next = after + gap.length;
+        if (source[next] === ';') end = next + 1;
+        else if (next === source.length || (/[\r\n]/.test(gap)
+            && !/^(?:[([.`*/%<>=&|^,?:]|\+(?!\+)|-(?!-)|in\b|instanceof\b)/.test(source.slice(next)))) end = after;
+        else break;
+    }
+    return new Blob([source.slice(0, end), '\n;\n', prefix, source.slice(end)], { type: 'application/javascript' });
+}
+
+(function installStableLive() {
+    if (typeof window === 'undefined') return;
+    try {
+        if (localStorage.getItem('reyohoho_enabled') === 'false'
+            || localStorage.getItem('reyohoho_stable_live') !== 'true' || window.__reyohohoStableLive) return;
+    } catch (_) { return; }
+    window.__reyohohoStableLive = true;
+    window.fetch = createStableLiveFetch(window.fetch.bind(window));
+    const OriginalWorker = window.Worker;
+    if (!OriginalWorker) return;
+    const prefix = `/* reyohoho-stable-live-worker */\nif (!self.__reyohohoStableLive) {\nself.__reyohohoStableLive = true;\nself.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self));\n}\n`;
+    class StableWorker extends OriginalWorker {
+        constructor(url, options) {
+            let blobUrl;
+            try {
+                const parsed = new URL(url, location.href);
+                if (parsed.protocol === 'blob:' && /^https:\/\/(?:[^/]+\.)?twitch\.tv$/.test(parsed.origin)
+                    && !(options && options.type === 'module')) {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('GET', parsed.href, false);
+                    xhr.send();
+                    if (xhr.responseText && !xhr.responseText.includes('/* reyohoho-stable-live-worker */')) {
+                        blobUrl = URL.createObjectURL(createWorkerScriptBlob(xhr.responseText, prefix));
+                    }
+                }
+            } catch (_) { /* Leave an unreadable worker untouched. */ }
+            try { super(blobUrl || url, options); }
+            catch (error) {
+                if (!blobUrl) throw error;
+                URL.revokeObjectURL(blobUrl);
+                super(url, options);
+                return;
+            }
+            if (blobUrl) {
+                const revoke = () => URL.revokeObjectURL(blobUrl);
+                this.addEventListener('message', revoke, { once: true });
+                this.addEventListener('error', revoke, { once: true });
+                const terminate = this.terminate;
+                this.terminate = function () { revoke(); return terminate.call(this); };
+            }
+        }
+    }
+    // VAFT removes constructors whose source contains "twitch"; ours is compatible.
+    Object.defineProperty(StableWorker, 'toString', { value: () => 'function Worker() { [native code] }' });
+    window.Worker = StableWorker;
+})();
+
+
 
 
 // Inject styles when DOM is ready
@@ -1697,8 +2276,8 @@ function setPanelCompact(panel, compact) {
     button.title = label;
 }
 
-function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
-    const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle } = callbacks;
+function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
+    const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle, onStableLiveToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
     const hideAudioOnlyEnabled = hideAudioOnly === true;
     const sponsorDisplay = tubernetAdEnabled === true ? '' : 'none';
@@ -1776,6 +2355,16 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         </span>
         <label class="reyohoho-toggle">
           <input type="checkbox" id="reyohoho-irc-toggle" aria-label="Чат через прокси" ${irc.enabled ? 'checked' : ''}>
+          <span class="reyohoho-toggle-slider"></span>
+        </label>
+      </div>
+      <div class="reyohoho-row">
+        <span class="reyohoho-row-text">
+          <span class="reyohoho-row-title">Стабильный эфир · экспериментально</span>
+          <span class="reyohoho-row-desc" id="reyohoho-stable-live-desc">Не загружать незавершённые сегменты и повторять зависшие загрузки. Может увеличить задержку</span>
+        </span>
+        <label class="reyohoho-toggle">
+          <input type="checkbox" id="reyohoho-stable-live-toggle" aria-label="Стабильный эфир" aria-describedby="reyohoho-stable-live-desc" ${stableLive === true ? 'checked' : ''}>
           <span class="reyohoho-toggle-slider"></span>
         </label>
       </div>
@@ -1887,6 +2476,11 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         });
     }
 
+    panel.querySelector('#reyohoho-stable-live-toggle').addEventListener('change', (e) => {
+        e.stopPropagation();
+        if (onStableLiveToggle) onStableLiveToggle(e.target.checked);
+    });
+
     // VAFT toggle handler
     const vaftToggle = panel.querySelector('#reyohoho-vaft-toggle');
     const vaftTestBtn = panel.querySelector('#reyohoho-vaft-test');
@@ -1922,7 +2516,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
 // argument would coerce to `false` and visually animate a user-enabled
 // toggle (e.g. Audio Only) into the OFF position without actually
 // changing any persisted state.
-function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, hideAudioOnly, tubernetAdEnabled) {
+function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const irc = ircProxy !== undefined
         ? getIrcProxyDisplay(extensionEnabled, ircProxy)
         : null;
@@ -1935,6 +2529,8 @@ function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, h
         if (extToggle && typeof extensionEnabled === 'boolean') {
             extToggle.checked = extensionEnabled;
         }
+        const stableToggle = panel.querySelector('#reyohoho-stable-live-toggle');
+        if (stableToggle && typeof stableLive === 'boolean') stableToggle.checked = stableLive;
         const vaftToggle = panel.querySelector('#reyohoho-vaft-toggle');
         if (vaftToggle && typeof vaftEnabled === 'boolean') {
             vaftToggle.checked = vaftEnabled;
@@ -1981,21 +2577,21 @@ function updateProxyStatusInPanels(proxyStatus, ircProxy) {
     });
 }
 
-function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
+function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     if (!container || container.querySelector('.reyohoho-proxy-settings')) {
         return false;
     }
 
-    const panel = createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled);
+    const panel = createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive);
     container.insertBefore(panel, container.firstChild);
     if (!callbacks.panelCompact && callbacks.onPanelShown) callbacks.onPanelShown();
     return true;
 }
 
-function tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
+function tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const settingsMenu = document.querySelector('[data-a-target="player-settings-menu"]');
 
-    if (settingsMenu && injectIntoElement(settingsMenu, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled)) {
+    if (settingsMenu && injectIntoElement(settingsMenu, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive)) {
         console.log('[ReYohoho] Injected into player settings menu');
         return true;
     }
@@ -2030,7 +2626,8 @@ function startObserver(getState) {
                 s.callbacks,
                 s.ircProxy,
                 s.hideAudioOnly,
-                s.tubernetAdEnabled
+                s.tubernetAdEnabled,
+                s.stableLive
             );
         }
     });
@@ -2085,6 +2682,7 @@ function startObserver(getState) {
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
+    let stableLiveEnabled = false;
     let panelCompact = false;
     let proxyStatus = { status: 'unknown' };
     // Tubernet sponsor block gate. Fail-closed: starts hidden and is only
@@ -2145,6 +2743,18 @@ function startObserver(getState) {
         } catch (e) {
             return false;
         }
+    }
+
+    function isStableLiveEnabledSync() {
+        try { return localStorage.getItem('reyohoho_stable_live') === 'true'; }
+        catch (e) { return false; }
+    }
+
+    function saveStableLiveToLocalStorage(enabled) {
+        try {
+            localStorage.setItem('reyohoho_stable_live', String(enabled));
+            return true;
+        } catch (e) { return false; }
     }
 
     // Save extension state to localStorage for sync access
@@ -5018,6 +5628,10 @@ function createMediaSequencer(log) {
             console.log('Could not find player state');
             return;
         }
+        if ((isReload || isPausePlay) && window.__reyohohoPlayerRecovery && !window.__reyohohoPlayerRecovery.canReload('vaft')) {
+            if (isReload) postTwitchWorkerMessage('ReloadSkipped');
+            return;
+        }
         const wasPaused = player.isPaused() || player.core?.paused;
         if (wasPaused) {
             // User deliberately paused — respect their intent, don't auto-resume
@@ -5236,6 +5850,7 @@ function createMediaSequencer(log) {
             if (hardReload || refreshToken) {
                 playerBufferState.weJustPaused = Date.now();
             }
+            window.__reyohohoPlayerRecovery?.noteReload('vaft');
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
             postTwitchWorkerMessage('TriggeredPlayerReload');
             player.play()?.catch?.(() => {});
@@ -5544,221 +6159,14 @@ function createMediaSequencer(log) {
         }
     } catch {}
     console.log('[AD DEBUG] Config: ReloadPlayerAfterAd = ' + ReloadPlayerAfterAd + ', ForceAccessTokenPlayerType = ' + ForceAccessTokenPlayerType + ', PinBackupPlayerType = ' + PinBackupPlayerType);
-    // === ReYohoho: stall-recovery watchdog + verbose diagnostics ===
-    // Backup-swap during a heavily-contaminated ad break can leave the player
-    // stalled at the buffer end (all playable segments consumed, no recovery),
-    // showing a black screen + Play button. VAFT's buffer monitor skips the
-    // paused state, so this watchdog catches a frozen playhead with a drained
-    // buffer and forces a recovery reload. Verbose by default for debugging.
-    // Toggles: reyohoho_stall_watchdog=false, reyohoho_stall_verbose=false,
-    // reyohoho_stall_seconds=<n>, reyohoho_stall_hard=false.
-    (function reyohohoStallWatchdog() {
-        var enabled = true, verbose = true, hardReload = true;
-        try { enabled = localStorage.getItem('reyohoho_stall_watchdog') !== 'false'; } catch (e) {}
-        try { verbose = localStorage.getItem('reyohoho_stall_verbose') !== 'false'; } catch (e) {}
-        try { hardReload = localStorage.getItem('reyohoho_stall_hard') !== 'false'; } catch (e) {}
-        if (!enabled) return;
-        var STALL_SECONDS = 8;// steady-playback stall threshold
-        try { var sv = parseInt(localStorage.getItem('reyohoho_stall_seconds'), 10); if (!isNaN(sv) && sv >= 2) STALL_SECONDS = sv; } catch (e) {}
-        var STALL_INITIAL_SECONDS = 18;// grace while not-yet-started / mid ad-break / just reloaded (backup search legitimately takes ~5-10s)
-        try { var siv = parseInt(localStorage.getItem('reyohoho_stall_initial_seconds'), 10); if (!isNaN(siv) && siv >= 5) STALL_INITIAL_SECONDS = siv; } catch (e) {}
-        var POLL_MS = 1000;
-        var RECOVERY_COOLDOWN_MS = 15000;
-        var MAX_RECOVERIES = 6;
-        var RECOVERY_WINDOW_MS = 5 * 60 * 1000;
-        var lastTime = -1;
-        var frozenSinceTs = 0;
-        var lastLogTs = 0;
-        var lastRecoveryTs = 0;
-        var recoveryTimes = [];
-        var everPlayed = false;// has the stream ever advanced this session (vs a never-started black screen)
-        var lastChannel = null;
-        var neverStartedRecoveries = 0;// recoveries while !everPlayed (offline pages look like never-started stalls)
-        var channelUnavailable = false;// offline / playlist-404 — stop reload loops that flicker the player
-        function currentChannelKey() {
-            try {
-                var p = (location.pathname || '').split('?')[0].split('#')[0];
-                var seg = p.split('/')[1] || null;
-                return seg ? seg.toLowerCase() : null;
-            } catch (e) { return null; }
-        }
-        function ctx() {
-            var ps = (typeof getPlayerAndState === 'function') ? getPlayerAndState() : null;
-            var player = ps && ps.player;
-            var video = player && player.getHTMLVideoElement ? player.getHTMLVideoElement() : null;
-            return { ps: ps, player: player, video: video };
-        }
-        function isLive(ps) {
-            try { return !!(ps && ps.state && ps.state.props && ps.state.props.content && ps.state.props.content.type === 'live'); } catch (e) { return false; }
-        }
-        // Twitch offline channel shell (content.type can still be 'live' while playlist 404s).
-        function isOfflineDom() {
-            try {
-                return !!(document.querySelector('#offline-channel-main-content')
-                    || document.querySelector('[data-a-target="player-overlay-offline"]')
-                    || document.querySelector('[data-test-selector="offline-channel"]'));
-            } catch (e) { return false; }
-        }
-        // After a never-started hard reload, Idle+readyState=0 means the playlist never came up
-        // (offline / ErrorNotAvailable 404). Mid-stream stalls set everPlayed and are unaffected.
-        function isNeverStartedDead(c, now) {
-            try {
-                if (everPlayed || neverStartedRecoveries < 1 || !lastRecoveryTs) return false;
-                if ((now - lastRecoveryTs) < 8000) return false;
-                var state = c.player && c.player.getState ? c.player.getState() : '';
-                var video = c.video;
-                return state === 'Idle' && !!video && video.readyState === 0 && (video.buffered ? video.buffered.length === 0 : true);
-            } catch (e) { return false; }
-        }
-        function snap(reason, c) {
-            try {
-                var video = c.video, player = c.player;
-                var bufEnd = (video && video.buffered && video.buffered.length) ? video.buffered.end(video.buffered.length - 1) : 0;
-                var ct = video ? video.currentTime : 0;
-                console.log('[ReYohoho WD] ' + reason
-                    + ' | t=' + ct.toFixed(2)
-                    + ' bufEnd=' + bufEnd.toFixed(2)
-                    + ' ahead=' + (bufEnd - ct).toFixed(2)
-                    + ' paused=' + (video ? video.paused : '?')
-                    + ' readyState=' + (video ? video.readyState : '?')
-                    + ' networkState=' + (video ? video.networkState : '?')
-                    + ' ended=' + (video ? video.ended : '?')
-                    + ' playerState=' + (player && player.getState ? player.getState() : '?')
-                    + ' inAdBreak=' + ((typeof playerBufferState !== 'undefined') ? playerBufferState.inAdBreak : '?')
-                    + ' stripping=' + ((typeof isActivelyStrippingAds !== 'undefined') ? isActivelyStrippingAds : '?')
-                    + ' userPause=' + ((typeof playerBufferState !== 'undefined') ? playerBufferState.userPauseIntent : '?')
-                    + ' hidden=' + document.hidden);
-            } catch (e) {}
-        }
-        function recover(c) {
-            var now = Date.now();
-            recoveryTimes = recoveryTimes.filter(function (t) { return now - t < RECOVERY_WINDOW_MS; });
-            if (recoveryTimes.length >= MAX_RECOVERIES) {
-                console.log('[ReYohoho WD] recovery SUPPRESSED — cap reached (' + recoveryTimes.length + ' in 5min); leaving player as-is');
-                return;
-            }
-            // Offline / never-started dead players: at most one reload. Further attempts only
-            // re-404 the master playlist and flicker the UI; mid-stream stalls use everPlayed.
-            if (!everPlayed && neverStartedRecoveries >= 1) {
-                channelUnavailable = true;
-                console.log('[ReYohoho WD] recovery SUPPRESSED — never-started after prior reload (likely offline)');
-                return;
-            }
-            recoveryTimes.push(now);
-            lastRecoveryTs = now;
-            if (!everPlayed) neverStartedRecoveries++;
-            snap('RECOVERY ' + (hardReload ? 'hard' : 'soft') + ' reload (forced)', c);
-            try {
-                if (typeof playerBufferState !== 'undefined') {
-                    playerBufferState.userPauseIntent = false;
-                    playerBufferState.loggedPauseIntent = false;
-                    // Mark our own reload so the next freeze check grants settling grace
-                    // (STALL_INITIAL_SECONDS instead of STALL_SECONDS). A freshly reloaded
-                    // hard-reset instance starts at t=0/readyState=0 and needs time to spin
-                    // up; without this the watchdog re-fired every ~15s and cascaded.
-                    playerBufferState.lastReloadAt = now;
-                }
-                if (!c.ps || !c.ps.state) { console.log('[ReYohoho WD] recovery aborted — no player state'); return; }
-                var video = c.video;
-                var wasUnmuted = video && !video.muted;
-                if (video && wasUnmuted) { video.muted = true; }
-                c.ps.state.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: true });
-                if (c.player && c.player.play) { c.player.play()?.catch?.(function () {}); }
-                if (video && wasUnmuted) {
-                    var done = false;
-                    var restore = function () {
-                        if (done) return; done = true;
-                        document.removeEventListener('canplay', lis, true);
-                        document.removeEventListener('playing', lis, true);
-                        document.removeEventListener('loadeddata', lis, true);
-                        // Player-owned element, not the first <video> in the DOM: Twitch side/chat ad videos (#249) can come first.
-                        try { var cur = ctx().video || video; if (cur) cur.muted = false; } catch (e) {}
-                    };
-                    var lis = function (e) { if (e.target && e.target.tagName === 'VIDEO') restore(); };
-                    document.addEventListener('canplay', lis, true);
-                    document.addEventListener('playing', lis, true);
-                    document.addEventListener('loadeddata', lis, true);
-                    setTimeout(restore, 4000);
-                }
-            } catch (e) { console.log('[ReYohoho WD] recovery error: ' + (e && e.message)); }
-        }
-        setInterval(function () {
-            try {
-                var now = Date.now();
-                var c = ctx();
-                if (!c.player || !c.video) { lastTime = -1; frozenSinceTs = 0; return; }
-                if (!isLive(c.ps)) { lastTime = -1; frozenSinceTs = 0; return; }
-                var chan = currentChannelKey();
-                if (chan !== lastChannel) {
-                    lastChannel = chan;
-                    everPlayed = false;
-                    frozenSinceTs = 0;
-                    lastTime = -1;
-                    neverStartedRecoveries = 0;
-                    channelUnavailable = false;
-                }
-                var video = c.video;
-                var ct = video.currentTime;
-                var bufEnd = (video.buffered && video.buffered.length) ? video.buffered.end(video.buffered.length - 1) : 0;
-                var ahead = bufEnd - ct;
-                var advancing = (lastTime >= 0) && Math.abs(ct - lastTime) > 0.05;
-                lastTime = ct;
-                if (advancing || video.ended) {
-                    if (advancing) {
-                        everPlayed = true;
-                        neverStartedRecoveries = 0;
-                        channelUnavailable = false;
-                    }
-                    if (frozenSinceTs !== 0 && verbose) {
-                        console.log('[ReYohoho WD] recovered (advancing) after ' + ((now - frozenSinceTs) / 1000).toFixed(1) + 's, t=' + ct.toFixed(2));
-                    }
-                    frozenSinceTs = 0;
-                    return;
-                }
-                // Offline channel / failed never-started reload — do not hard-reload loop.
-                if (channelUnavailable || isOfflineDom() || isNeverStartedDead(c, now)) {
-                    if (!channelUnavailable) {
-                        channelUnavailable = true;
-                        if (verbose) snap('offline/unavailable — suppressing recovery', c);
-                    }
-                    frozenSinceTs = 0;
-                    return;
-                }
-                // User deliberately paused — thin live-edge buffer looks like a stall but isn't.
-                if (video.paused && (typeof playerBufferState !== 'undefined') && playerBufferState.userPauseIntent) {
-                    frozenSinceTs = 0;
-                    return;
-                }
-                // Frozen playhead. Only a drained buffer counts as a real stall —
-                // a user pause keeps buffered content ahead of the playhead.
-                if (ahead >= 1.5) { frozenSinceTs = 0; return; }
-                if (frozenSinceTs === 0) { frozenSinceTs = now; snap('freeze start (buffer drained)', c); }
-                var frozenFor = (now - frozenSinceTs) / 1000;
-                // Longer grace while the stream has not started yet, during an ad
-                // break, or right after a reload — finding a clean backup legitimately
-                // takes ~5-10s and we must not interrupt it. Short threshold applies
-                // only to an unexpected stall on already-playing content.
-                var inAd = (typeof playerBufferState !== 'undefined' && playerBufferState.inAdBreak) ? true : false;
-                var stripping = (typeof isActivelyStrippingAds !== 'undefined' && isActivelyStrippingAds) ? true : false;
-                var recentReload = (typeof playerBufferState !== 'undefined' && playerBufferState.lastReloadAt && (now - playerBufferState.lastReloadAt) < 20000) ? true : false;
-                var settling = (!everPlayed) || inAd || stripping || recentReload;
-                var threshold = settling ? STALL_INITIAL_SECONDS : STALL_SECONDS;
-                if (verbose && now - lastLogTs >= 2000) {
-                    lastLogTs = now;
-                    snap('frozen ' + frozenFor.toFixed(1) + 's (need ' + threshold + 's, everPlayed=' + everPlayed + ', settling=' + settling + ')', c);
-                }
-                if (frozenFor >= threshold && !document.hidden && (now - lastRecoveryTs) >= RECOVERY_COOLDOWN_MS) {
-                    if (video.paused && (typeof playerBufferState !== 'undefined') && playerBufferState.userPauseIntent) {
-                        frozenSinceTs = 0;
-                        return;
-                    }
-                    frozenSinceTs = 0;
-                    recover(c);
-                }
-            } catch (e) {}
-        }, POLL_MS);
-        console.log('[ReYohoho WD] stall watchdog active (stall=' + STALL_SECONDS + 's, hard=' + hardReload + ', verbose=' + verbose + ')');
-    })();
+    // ReYohoho: share reload timing and ad state with the independent watchdog.
+    if (window.__reyohohoPlayerRecovery) {
+        window.__reyohohoPlayerRecovery.vaft = {
+            state: playerBufferState,
+            getPlayerAndState,
+            isStripping: () => isActivelyStrippingAds
+        };
+    }
 
     hookWindowWorker();
     hookFetch();
@@ -5819,7 +6227,7 @@ function createMediaSequencer(log) {
     // Load settings
     async function loadSettings() {
         try {
-            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact']);
+            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact', 'stableLiveEnabled']);
             proxyProviderId = getProxyProvider(result.proxyProvider).id;
             panelCompact = result.panelCompact === true;
             
@@ -5830,6 +6238,14 @@ function createMediaSequencer(log) {
                 extensionEnabled = isExtensionEnabledSync();
             }
             
+            const previousStableLive = isStableLiveEnabledSync();
+            stableLiveEnabled = typeof result.stableLiveEnabled === 'boolean' ? result.stableLiveEnabled : previousStableLive;
+            // Restore document_start flags after site storage was cleared, before reloading once.
+            if (saveStableLiveToLocalStorage(stableLiveEnabled) && extensionEnabled && stableLiveEnabled !== previousStableLive) {
+                location.reload();
+                return;
+            }
+
             if (typeof result.vaftEnabled === 'boolean') {
                 vaftEnabled = result.vaftEnabled;
                 // Sync to localStorage for next page load
@@ -5896,6 +6312,17 @@ function createMediaSequencer(log) {
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving VAFT state:', e);
+        }
+    }
+
+    async function saveStableLiveEnabled(enabled) {
+        try {
+            await storageAdapter.set({ stableLiveEnabled: enabled });
+            saveStableLiveToLocalStorage(enabled);
+            stableLiveEnabled = enabled;
+            location.reload();
+        } catch (e) {
+            console.error('[ReYohoho] Error saving stable live mode:', e);
         }
     }
 
@@ -6021,7 +6448,7 @@ function createMediaSequencer(log) {
             saveIrcProxyEnabledToLocalStorage(enabled);
             console.log(`[ReYohoho] IRC proxy ${enabled ? 'enabled' : 'disabled'}`);
             dispatchIrcProxyDrop(enabled ? 'toggle-on' : 'toggle-off');
-            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         } catch (e) {
             console.error('[ReYohoho] Error saving IRC proxy state:', e);
         }
@@ -6077,6 +6504,7 @@ function createMediaSequencer(log) {
         },
         onExtensionToggle: saveExtensionEnabled,
         onVaftToggle: saveVaftEnabled,
+        onStableLiveToggle: saveStableLiveEnabled,
         onIrcProxyToggle: saveIrcProxyEnabled,
         onHideAudioOnlyToggle: saveHideAudioOnlyEnabled,
         onProviderChange: saveProxyProvider,
@@ -6136,7 +6564,8 @@ function createMediaSequencer(log) {
             callbacks,
             ircProxy: ircProxyState(),
             hideAudioOnly: hideAudioOnlyEnabled,
-            tubernetAdEnabled
+            tubernetAdEnabled,
+            stableLive: stableLiveEnabled
         };
     }
 
@@ -6147,7 +6576,7 @@ function createMediaSequencer(log) {
         
         // Periodic check
         setInterval(() => {
-            tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         }, 500);
         
         // Periodic status update
@@ -6166,11 +6595,11 @@ function createMediaSequencer(log) {
         // the cached flag reflects current reality on a fresh page load.
         const ircInterval = typeof IRC_PROXY_CHECK_INTERVAL !== 'undefined' ? IRC_PROXY_CHECK_INTERVAL : 30000;
         checkIrcProxyAvailability().then(() => {
-            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         });
         setInterval(async () => {
             await checkIrcProxyAvailability();
-            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         }, ircInterval);
     }
 
@@ -6182,7 +6611,7 @@ function createMediaSequencer(log) {
         } catch (e) {
             tubernetAdEnabled = false;
         }
-        updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+        updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
     }
 
     // Listen for storage changes (extensions)
@@ -6195,11 +6624,11 @@ function createMediaSequencer(log) {
                 }
                 if (changes.extensionEnabled) {
                     extensionEnabled = changes.extensionEnabled.newValue;
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.vaftEnabled) {
                     vaftEnabled = changes.vaftEnabled.newValue;
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.ircProxyEnabled) {
                     ircProxyEnabled = changes.ircProxyEnabled.newValue;
@@ -6208,12 +6637,17 @@ function createMediaSequencer(log) {
                     // their active IRC sockets and reconnect via the new
                     // route without requiring a manual reload.
                     dispatchIrcProxyDrop(ircProxyEnabled ? 'toggle-on-sync' : 'toggle-off-sync');
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
+                }
+                if (changes.stableLiveEnabled) {
+                    stableLiveEnabled = changes.stableLiveEnabled.newValue === true;
+                    saveStableLiveToLocalStorage(stableLiveEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.hideAudioOnlyEnabled) {
                     hideAudioOnlyEnabled = changes.hideAudioOnlyEnabled.newValue;
                     saveHideAudioOnlyToLocalStorage(hideAudioOnlyEnabled);
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
             }
         });

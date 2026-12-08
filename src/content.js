@@ -37,6 +37,7 @@
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
+    let stableLiveEnabled = false;
     let panelCompact = false;
     let proxyStatus = { status: 'unknown' };
     // Tubernet sponsor block gate. Fail-closed: starts hidden and is only
@@ -97,6 +98,18 @@
         } catch (e) {
             return false;
         }
+    }
+
+    function isStableLiveEnabledSync() {
+        try { return localStorage.getItem('reyohoho_stable_live') === 'true'; }
+        catch (e) { return false; }
+    }
+
+    function saveStableLiveToLocalStorage(enabled) {
+        try {
+            localStorage.setItem('reyohoho_stable_live', String(enabled));
+            return true;
+        } catch (e) { return false; }
     }
 
     // Save extension state to localStorage for sync access
@@ -167,7 +180,7 @@
     // Load settings
     async function loadSettings() {
         try {
-            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact']);
+            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact', 'stableLiveEnabled']);
             proxyProviderId = getProxyProvider(result.proxyProvider).id;
             panelCompact = result.panelCompact === true;
             
@@ -178,6 +191,14 @@
                 extensionEnabled = isExtensionEnabledSync();
             }
             
+            const previousStableLive = isStableLiveEnabledSync();
+            stableLiveEnabled = typeof result.stableLiveEnabled === 'boolean' ? result.stableLiveEnabled : previousStableLive;
+            // Restore document_start flags after site storage was cleared, before reloading once.
+            if (saveStableLiveToLocalStorage(stableLiveEnabled) && extensionEnabled && stableLiveEnabled !== previousStableLive) {
+                location.reload();
+                return;
+            }
+
             if (typeof result.vaftEnabled === 'boolean') {
                 vaftEnabled = result.vaftEnabled;
                 // Sync to localStorage for next page load
@@ -244,6 +265,17 @@
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving VAFT state:', e);
+        }
+    }
+
+    async function saveStableLiveEnabled(enabled) {
+        try {
+            await storageAdapter.set({ stableLiveEnabled: enabled });
+            saveStableLiveToLocalStorage(enabled);
+            stableLiveEnabled = enabled;
+            location.reload();
+        } catch (e) {
+            console.error('[ReYohoho] Error saving stable live mode:', e);
         }
     }
 
@@ -369,7 +401,7 @@
             saveIrcProxyEnabledToLocalStorage(enabled);
             console.log(`[ReYohoho] IRC proxy ${enabled ? 'enabled' : 'disabled'}`);
             dispatchIrcProxyDrop(enabled ? 'toggle-on' : 'toggle-off');
-            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         } catch (e) {
             console.error('[ReYohoho] Error saving IRC proxy state:', e);
         }
@@ -425,6 +457,7 @@
         },
         onExtensionToggle: saveExtensionEnabled,
         onVaftToggle: saveVaftEnabled,
+        onStableLiveToggle: saveStableLiveEnabled,
         onIrcProxyToggle: saveIrcProxyEnabled,
         onHideAudioOnlyToggle: saveHideAudioOnlyEnabled,
         onProviderChange: saveProxyProvider,
@@ -484,7 +517,8 @@
             callbacks,
             ircProxy: ircProxyState(),
             hideAudioOnly: hideAudioOnlyEnabled,
-            tubernetAdEnabled
+            tubernetAdEnabled,
+            stableLive: stableLiveEnabled
         };
     }
 
@@ -495,7 +529,7 @@
         
         // Periodic check
         setInterval(() => {
-            tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         }, 500);
         
         // Periodic status update
@@ -514,11 +548,11 @@
         // the cached flag reflects current reality on a fresh page load.
         const ircInterval = typeof IRC_PROXY_CHECK_INTERVAL !== 'undefined' ? IRC_PROXY_CHECK_INTERVAL : 30000;
         checkIrcProxyAvailability().then(() => {
-            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         });
         setInterval(async () => {
             await checkIrcProxyAvailability();
-            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+            updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         }, ircInterval);
     }
 
@@ -530,7 +564,7 @@
         } catch (e) {
             tubernetAdEnabled = false;
         }
-        updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+        updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
     }
 
     // Listen for storage changes (extensions)
@@ -543,11 +577,11 @@
                 }
                 if (changes.extensionEnabled) {
                     extensionEnabled = changes.extensionEnabled.newValue;
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.vaftEnabled) {
                     vaftEnabled = changes.vaftEnabled.newValue;
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.ircProxyEnabled) {
                     ircProxyEnabled = changes.ircProxyEnabled.newValue;
@@ -556,12 +590,17 @@
                     // their active IRC sockets and reconnect via the new
                     // route without requiring a manual reload.
                     dispatchIrcProxyDrop(ircProxyEnabled ? 'toggle-on-sync' : 'toggle-off-sync');
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
+                }
+                if (changes.stableLiveEnabled) {
+                    stableLiveEnabled = changes.stableLiveEnabled.newValue === true;
+                    saveStableLiveToLocalStorage(stableLiveEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.hideAudioOnlyEnabled) {
                     hideAudioOnlyEnabled = changes.hideAudioOnlyEnabled.newValue;
                     saveHideAudioOnlyToLocalStorage(hideAudioOnlyEnabled);
-                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled);
+                    updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
             }
         });

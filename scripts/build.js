@@ -150,6 +150,19 @@ function buildIrcWsProxyInjector() {
 `;
 }
 
+// Firefox's isolated content script needs the same MAIN-world bootstraps as Chromium.
+function buildMainWorldInjector(file) {
+    const code = escapeForTemplateLiteral(removeModuleExports(readFile(path.join(SRC_DIR, 'core', file))));
+    return `(function () {
+    try {
+        const script = document.createElement('script');
+        script.textContent = \`${code}\`;
+        (document.head || document.documentElement).appendChild(script);
+        script.remove();
+    } catch (e) { console.warn('[ReYohoho] MAIN bootstrap unavailable (${file}):', e); }
+})();\n\n`;
+}
+
 // Read core/constants.js with VERSION synced from package.json.
 // This VERSION is what the in-page UI panel displays.
 function readConstants() {
@@ -222,7 +235,8 @@ function buildFirefox() {
     // Prepend IRC WS proxy injector so it runs before Twitch's bundle.
     // Firefox MV2 can't declare a MAIN-world content script in the manifest,
     // so we inject a <script> tag at document_start instead.
-    contentContent = buildIrcWsProxyInjector() + contentContent;
+    contentContent = buildIrcWsProxyInjector() + buildMainWorldInjector('player-recovery.js')
+        + buildMainWorldInjector('live-stability.js') + contentContent;
 
     writeFile(path.join(firefoxDir, 'content.js'), contentContent);
     
@@ -289,6 +303,9 @@ try {
 ${vaftCode}
 })();`;
     writeFile(path.join(chromiumDir, 'vaft.js'), chromiumVaftBundle);
+
+    writeFile(path.join(chromiumDir, 'player-recovery.js'), readFile(path.join(SRC_DIR, 'core', 'player-recovery.js')));
+    writeFile(path.join(chromiumDir, 'live-stability.js'), removeModuleExports(readFile(path.join(SRC_DIR, 'core', 'live-stability.js'))).trimEnd() + '\n');
 
     // Copy IRC WebSocket URL rewriter (runs in MAIN world via manifest)
     copyFile(
@@ -362,6 +379,10 @@ function buildUserscript() {
     // MAIN world, so the WebSocket wrapper installs directly without any
     // <script> tag injection.
     userscript += readFile(path.join(SRC_DIR, 'core', 'irc-ws-proxy.js'));
+    userscript += '\n\n';
+    userscript += readFile(path.join(SRC_DIR, 'core', 'player-recovery.js'));
+    userscript += '\n\n';
+    userscript += removeModuleExports(readFile(path.join(SRC_DIR, 'core', 'live-stability.js')));
     userscript += '\n\n';
     
     // Add styles injection (using DOM, not GM_addStyle since we use @grant none)

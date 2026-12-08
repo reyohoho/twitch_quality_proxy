@@ -168,9 +168,10 @@
     // ============================================
     const originalWorker = window.Worker;
     window.Worker = function (scriptURL, options) {
+        if (!new.target) throw new TypeError('Worker requires new');
         // Skip if extension is disabled
         if (!extensionEnabled) {
-            return new originalWorker(scriptURL, options);
+            return Reflect.construct(originalWorker, [scriptURL, options], new.target);
         }
 
         console.log('[ReYohoho] Intercepting Worker creation:', scriptURL);
@@ -269,13 +270,11 @@
                 })();
             `;
 
-            workerCode = proxyCode + '\n' + workerCode;
-
-            const blob = new Blob([workerCode], { type: 'application/javascript' });
+            const blob = createWorkerScriptBlob(workerCode, proxyCode);
             const newBlobURL = URL.createObjectURL(blob);
 
             console.log('[ReYohoho] Created patched worker with proxy hooks');
-            const worker = new originalWorker(newBlobURL, options);
+            const worker = Reflect.construct(originalWorker, [newBlobURL, options], new.target);
 
             // Listen for intercept messages from worker
             worker.addEventListener('message', function (e) {
@@ -287,8 +286,13 @@
             return worker;
         }
 
-        return new originalWorker(scriptURL, options);
+        return Reflect.construct(originalWorker, [scriptURL, options], new.target);
     };
+
+    // Keep our proxy wrapper in VAFT's compatible constructor chain.
+    Object.setPrototypeOf(window.Worker, originalWorker);
+    window.Worker.prototype = originalWorker.prototype;
+    Object.defineProperty(window.Worker, 'toString', { value: () => 'function Worker() { [native code] }' });
 
     // ============================================
     // INTERCEPT NOTIFICATION

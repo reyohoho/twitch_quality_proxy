@@ -131,8 +131,8 @@ function setPanelCompact(panel, compact) {
     button.title = label;
 }
 
-function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
-    const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle } = callbacks;
+function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
+    const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle, onStableLiveToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
     const hideAudioOnlyEnabled = hideAudioOnly === true;
     const sponsorDisplay = tubernetAdEnabled === true ? '' : 'none';
@@ -210,6 +210,16 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         </span>
         <label class="reyohoho-toggle">
           <input type="checkbox" id="reyohoho-irc-toggle" aria-label="Чат через прокси" ${irc.enabled ? 'checked' : ''}>
+          <span class="reyohoho-toggle-slider"></span>
+        </label>
+      </div>
+      <div class="reyohoho-row">
+        <span class="reyohoho-row-text">
+          <span class="reyohoho-row-title">Стабильный эфир · экспериментально</span>
+          <span class="reyohoho-row-desc" id="reyohoho-stable-live-desc">Не загружать незавершённые сегменты и повторять зависшие загрузки. Может увеличить задержку</span>
+        </span>
+        <label class="reyohoho-toggle">
+          <input type="checkbox" id="reyohoho-stable-live-toggle" aria-label="Стабильный эфир" aria-describedby="reyohoho-stable-live-desc" ${stableLive === true ? 'checked' : ''}>
           <span class="reyohoho-toggle-slider"></span>
         </label>
       </div>
@@ -321,6 +331,11 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         });
     }
 
+    panel.querySelector('#reyohoho-stable-live-toggle').addEventListener('change', (e) => {
+        e.stopPropagation();
+        if (onStableLiveToggle) onStableLiveToggle(e.target.checked);
+    });
+
     // VAFT toggle handler
     const vaftToggle = panel.querySelector('#reyohoho-vaft-toggle');
     const vaftTestBtn = panel.querySelector('#reyohoho-vaft-test');
@@ -356,7 +371,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
 // argument would coerce to `false` and visually animate a user-enabled
 // toggle (e.g. Audio Only) into the OFF position without actually
 // changing any persisted state.
-function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, hideAudioOnly, tubernetAdEnabled) {
+function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const irc = ircProxy !== undefined
         ? getIrcProxyDisplay(extensionEnabled, ircProxy)
         : null;
@@ -369,6 +384,8 @@ function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, h
         if (extToggle && typeof extensionEnabled === 'boolean') {
             extToggle.checked = extensionEnabled;
         }
+        const stableToggle = panel.querySelector('#reyohoho-stable-live-toggle');
+        if (stableToggle && typeof stableLive === 'boolean') stableToggle.checked = stableLive;
         const vaftToggle = panel.querySelector('#reyohoho-vaft-toggle');
         if (vaftToggle && typeof vaftEnabled === 'boolean') {
             vaftToggle.checked = vaftEnabled;
@@ -415,21 +432,21 @@ function updateProxyStatusInPanels(proxyStatus, ircProxy) {
     });
 }
 
-function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
+function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     if (!container || container.querySelector('.reyohoho-proxy-settings')) {
         return false;
     }
 
-    const panel = createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled);
+    const panel = createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive);
     container.insertBefore(panel, container.firstChild);
     if (!callbacks.panelCompact && callbacks.onPanelShown) callbacks.onPanelShown();
     return true;
 }
 
-function tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled) {
+function tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const settingsMenu = document.querySelector('[data-a-target="player-settings-menu"]');
 
-    if (settingsMenu && injectIntoElement(settingsMenu, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled)) {
+    if (settingsMenu && injectIntoElement(settingsMenu, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive)) {
         console.log('[ReYohoho] Injected into player settings menu');
         return true;
     }
@@ -464,7 +481,8 @@ function startObserver(getState) {
                 s.callbacks,
                 s.ircProxy,
                 s.hideAudioOnly,
-                s.tubernetAdEnabled
+                s.tubernetAdEnabled,
+                s.stableLive
             );
         }
     });

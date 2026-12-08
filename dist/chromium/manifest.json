@@ -40,6 +40,19 @@
         "https://dashboard.twitch.tv/*"
       ],
       "js": [
+        "player-recovery.js",
+        "live-stability.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.twitch.tv/*",
+        "https://twitch.tv/*",
+        "https://dashboard.twitch.tv/*"
+      ],
+      "js": [
         "vaft.js"
       ],
       "run_at": "document_start",
