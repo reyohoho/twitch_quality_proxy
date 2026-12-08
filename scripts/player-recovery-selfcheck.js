@@ -35,12 +35,20 @@ class Events {
 }
 function harness(options = {}) {
     let now = 1700000000000, timerId = 0, root, offline = false;
-    const timers = new Map(), reloads = [], messages = [];
+    const timers = new Map(), reloads = [], messages = [], warnings = [];
+    const rte = { vod: null, busy: false };
+    const container = {
+        querySelector(selector) {
+            if (selector === '.rte-lr-vod-video') return rte.vod;
+            if (selector === '.rte-restart-player-button[aria-busy="true"]') return rte.busy ? {} : null;
+            return null;
+        }
+    };
     const saved = new Map(Object.entries({ reyohoho_stall_verbose: 'false', reyohoho_stable_live: 'true', ...options.settings }));
     const video = Object.assign(new Events(), {
         currentTime: 100, paused: false, ended: false, readyState: 2, muted: false,
         volume: 0.7, isConnected: true, tagName: 'VIDEO', end: 100.5, bufferCount: 1,
-        seekable: { length: 0 }
+        seekable: { length: 0 }, closest: () => container
     });
     video.buffered = { get length() { return video.bufferCount; }, start: () => video.currentTime - 1, end: () => video.end };
     const player = {
@@ -76,7 +84,7 @@ function harness(options = {}) {
         hidden: false, pictureInPictureElement: null,
         querySelector(selector) {
             if (selector === '#root') return root;
-            return offline && selector.includes('offline') ? {} : null;
+            return container.querySelector(selector) || (offline && selector.includes('offline') ? {} : null);
         }
     });
     const localStorage = {
@@ -89,7 +97,8 @@ function harness(options = {}) {
         return id;
     };
     const ctx = vm.createContext({
-        console: { log() {}, warn() {} }, document, localStorage,
+        console: { log() {}, warn: (...args) => warnings.push(args) }, document, localStorage,
+        getComputedStyle: element => ({ visibility: element.visibility || 'visible' }),
         navigator: { onLine: true },
         location: { pathname: '/channel', hostname: 'www.twitch.tv', ...options.location },
         frameElement: options.nested ? {} : null,
@@ -112,6 +121,7 @@ function harness(options = {}) {
             if (timer.interval) timer.at += timer.interval;
             else timers.delete(id);
             timer.fn();
+            assert.deepStrictEqual(warnings, [], 'observation must not silently fail');
         }
         now = end;
     }
@@ -121,6 +131,12 @@ function harness(options = {}) {
             video.end = video.currentTime + 0.5;
             advance(1000);
         }
+    }
+    function rewind(visible = true) {
+        rte.vod = {
+            isConnected: true, visible, visibility: 'visible',
+            getClientRects() { return this.visible ? [{}] : []; }
+        };
     }
     function attachVaft() {
         ctx.playerBufferState = { inAdBreak: false, userPauseIntent: false, weJustPaused: 0, lastReloadAt: 0 };
@@ -133,9 +149,12 @@ function harness(options = {}) {
             postTwitchWorkerMessage: message => messages.push(message)
         });
         vm.runInContext(extractFunction(vaftSource, 'doTwitchPlayerTask'), ctx);
+        const monitor = extractFunction(vaftSource, 'monitorPlayerBuffering');
+        vm.runInContext(monitor.slice(0, monitor.indexOf('        if (playerForMonitoringBuffering) {')) + '\n}', ctx);
+        ctx.monitorPlayerBuffering();
     }
     return {
-        ctx, video, player, state, saved, reloads, timers, messages, advance, normally, attachVaft,
+        ctx, video, player, state, saved, reloads, timers, messages, advance, normally, attachVaft, rte, rewind,
         offline(value) { offline = value; },
         root(value) { root = value; }, makeRoot,
         now: () => now
@@ -331,8 +350,176 @@ for (const auto of [true, undefined]) {
     assert.strictEqual(h.reloads.length, 1, 'a later buffered range must not hide a drained playhead');
 }
 
+// Active RTE / RTE-FFZ rewind owns the native player's temporary audio state.
+for (const vaft of [false, true]) {
+    const h = harness();
+    if (vaft) h.attachVaft();
+    h.rewind();
+    h.video.volume = 0;
+    if (vaft) {
+        let pauses = 0;
+        h.player.pause = () => { pauses++; };
+        h.ctx.doTwitchPlayerTask(false, true, 'early');
+        h.ctx.doTwitchPlayerTask(true, false);
+        assert.strictEqual(pauses, 0, 'VAFT pause/play must also respect rewind');
+    }
+    h.advance(60000);
+    assert.strictEqual(h.reloads.length, 0, 'rewind blocks both watchdog and VAFT, even before the first tick');
+    assert.strictEqual(h.saved.has('volume'), false, 'do not save RTE temporary zero volume');
+    assert.strictEqual(h.saved.has('video-muted'), false, 'do not save RTE temporary mute');
+}
+for (const guard of ['preload', 'hidden', 'detached', 'other-player']) {
+    const h = harness(); h.normally(); h.rewind(guard !== 'preload');
+    if (guard === 'hidden') h.rte.vod.visibility = 'hidden';
+    if (guard === 'detached') h.rte.vod.isConnected = false;
+    if (guard === 'other-player') h.video.closest = () => ({ querySelector: () => null });
+    h.advance(9000);
+    assert.strictEqual(h.reloads.length, 1, guard + ' must not disable native recovery');
+}
+{
+    const h = harness(); h.normally(); h.video.volume = 0;
+    h.advance(9000);
+    assert.strictEqual(h.reloads.length, 1, 'ordinary zero volume does not imply rewind');
+    assert.strictEqual(h.saved.get('volume'), '0');
+}
+{
+    const h = harness(); h.attachVaft(); h.normally(); h.advance(7000);
+    h.rewind(); h.advance(30000);
+    h.rte.vod.visible = false;
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), false, 'return to live starts fresh settling');
+    h.advance(17000);
+    h.ctx.doTwitchPlayerTask(false, true, 'early');
+    h.ctx.doTwitchPlayerTask(true, false);
+    assert.strictEqual(h.reloads.length, 0, 'no stale freeze or competing VAFT restart after rewind');
+    h.advance(1000);
+    assert.strictEqual(h.reloads.length, 1, 'a real stall can recover after return-to-live grace');
+}
+for (const stuck of [false, true]) {
+    const h = harness(); h.attachVaft(); h.normally(); h.advance(7000);
+    h.rte.busy = true;
+    h.ctx.doTwitchPlayerTask(false, true, 'early');
+    h.advance(stuck ? 20000 : 5000);
+    assert.strictEqual(h.reloads.length, 0, 'RTE restart owns the player while busy');
+    if (!stuck) h.rte.busy = false;
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), false);
+    h.advance(17000);
+    assert.strictEqual(h.reloads.length, 0, 'RTE restart receives startup grace');
+    h.advance(1000);
+    assert.strictEqual(h.reloads.length, 1, stuck ? 'stale busy cannot suppress recovery forever' : 'external restart can still fail and recover');
+}
+for (const event of ['emptied', 'loadstart']) {
+    const h = harness(); h.attachVaft(); h.normally(); h.advance(7000);
+    h.video.currentTime = 0; h.video.end = 0; h.video.readyState = 0;
+    h.video.emit(event);
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), false);
+    h.advance(17000);
+    h.ctx.doTwitchPlayerTask(false, true, 'early');
+    assert.strictEqual(h.reloads.length, 0, event + ' grants an external-source settling period');
+    h.advance(1000);
+    assert.strictEqual(h.reloads.length, 1, event + ' cannot permanently disable recovery');
+}
+{
+    const h = harness(); h.normally();
+    for (let i = 0; i < 19; i++) { h.video.emit('loadstart'); h.advance(1000); }
+    assert.strictEqual(h.reloads.length, 1, 'repeated source events without progress cannot renew grace forever');
+}
+{
+    const h = harness(); h.normally();
+    for (let i = 0; i < 9; i++) { h.video.emit('waiting'); h.advance(1000); }
+    assert.strictEqual(h.reloads.length, 1, 'ordinary buffering is not an external restart');
+}
+for (const replacement of ['video', 'player']) {
+    const h = harness(); h.normally(); h.advance(7000);
+    if (replacement === 'video') {
+        const next = Object.assign(new Events(), {
+            currentTime: 0, paused: false, ended: false, readyState: 0, muted: false,
+            isConnected: true, buffered: { length: 0 }, closest: h.video.closest
+        });
+        h.player.getHTMLVideoElement = () => next;
+    } else {
+        h.root({ '__reactContainer$next': {
+            stateNode: { setPlayerActive() {}, props: { mediaPlayerInstance: { ...h.player } } },
+            sibling: { stateNode: h.state }
+        } });
+    }
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), false);
+    h.advance(17000);
+    assert.strictEqual(h.reloads.length, 0, replacement + ' replacement must not inherit a stale freeze');
+    h.advance(1000);
+    assert.strictEqual(h.reloads.length, 1, replacement + ' replacement can recover if still stalled');
+    if (replacement === 'video') {
+        assert.strictEqual(h.video.listeners.get('emptied').size, 0, 'detach old source listeners');
+        h.video.emit('emptied');
+    }
+}
+{
+    const h = harness(); h.normally(); h.player.pause(); h.video.emit('emptied');
+    h.advance(60000);
+    assert.strictEqual(h.reloads.length, 0, 'external reset must not erase deliberate user pause');
+}
+for (const disabled of [false, true]) {
+    const h = harness(); h.normally(); h.advance(9000);
+    h.rewind();
+    h.ctx.document.emit('canplay', h.video);
+    h.advance(5000);
+    assert.strictEqual(h.video.muted, true, 'defer audio cleanup rather than override active RTE rewind');
+    if (disabled) h.saved.set('reyohoho_stable_live', 'false');
+    h.rte.vod.visible = false;
+    h.advance(1000);
+    assert.strictEqual(h.video.muted, false, 'undo our temporary mute after rewind, even if recovery was disabled');
+    assert.strictEqual(h.reloads.length, 1);
+}
+{
+    const h = harness(); h.video.playbackRate = 1.5;
+    for (let i = 0; i < 40; i++) {
+        h.video.currentTime += h.video.playbackRate;
+        h.video.end = h.video.currentTime + 0.5;
+        h.advance(1000);
+    }
+    assert.strictEqual(h.reloads.length, 0, 'live catchup speed is not a stall');
+    assert.strictEqual(h.video.playbackRate, 1.5, 'do not change RTE catchup speed');
+}
+
+// A later mute choice transfers audio ownership away from our temporary pre-mute.
+{
+    const h = harness(); h.normally(); h.advance(9000);
+    h.rewind(); h.advance(30000);
+    h.video.muted = false; h.ctx.document.emit('volumechange', h.video);
+    h.video.muted = true; h.ctx.document.emit('volumechange', h.video);
+    h.rte.vod.visible = false; h.advance(1000);
+    assert.strictEqual(h.video.muted, true, 'deferred cleanup must preserve a later user mute');
+    assert.strictEqual(h.ctx.document.listeners.get('volumechange').size, 0, 'release audio ownership listener');
+}
+{
+    const h = harness(); h.normally(); h.advance(9000);
+    const next = Object.assign(new Events(), {
+        currentTime: 0, paused: false, ended: false, readyState: 0, muted: true,
+        isConnected: true, buffered: { length: 0 }, closest: h.video.closest
+    });
+    h.player.getHTMLVideoElement = () => next;
+    h.rewind(); h.ctx.document.emit('canplay', next);
+    next.muted = false; h.ctx.document.emit('volumechange', next);
+    next.muted = true; h.ctx.document.emit('volumechange', next);
+    h.rte.vod.visible = false; h.advance(1000);
+    assert.strictEqual(next.muted, true, 'respect later mute on the replacement video');
+    assert.strictEqual(h.video.muted, false, 'still undo our pre-mute on the original connected video');
+}
+// RTE source teardown pauses are not new user intent, in either pause observer.
+for (const vaft of [false, true]) for (const paused of [false, true]) {
+    const h = harness();
+    if (vaft) h.attachVaft();
+    h.normally();
+    if (paused) h.player.pause();
+    h.rte.busy = true; h.advance(1000);
+    h.player.pause(); h.video.readyState = 0; h.video.end = h.video.currentTime;
+    h.video.emit('emptied'); h.advance(4000);
+    h.rte.busy = false; h.advance(60000);
+    assert.strictEqual(h.reloads.length > 0, !paused, 'RTE pause is programmatic but a preexisting user pause is preserved');
+}
+
 // The exact maintained generator patch produces the shipping VAFT integration.
 const clean = vaftSource.replace(bridge + '\n', '')
+    .replace("if ((!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000) && !window.__reyohohoPlayerRecovery?.isProgrammaticPause?.(video))", "if (!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000)")
     .replace("        if ((isReload || isPausePlay) && window.__reyohohoPlayerRecovery && !window.__reyohohoPlayerRecovery.canReload('vaft')) {\n            if (isReload) postTwitchWorkerMessage('ReloadSkipped');\n            return;\n        }\n", '')
     .replace("            window.__reyohohoPlayerRecovery?.noteReload('vaft');\n", '');
 assert.strictEqual(sync.applyPlayerRecoveryPatches(clean), vaftSource);

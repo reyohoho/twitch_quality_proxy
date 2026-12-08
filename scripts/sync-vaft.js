@@ -91,6 +91,9 @@ function applyPlayerRecoveryPatches(code) {
     const entry = "        const wasPaused = player.isPaused() || player.core?.paused;";
     code = replaceOnce(code, entry,
         "        if ((isReload || isPausePlay) && window.__reyohohoPlayerRecovery && !window.__reyohohoPlayerRecovery.canReload('vaft')) {\n            if (isReload) postTwitchWorkerMessage('ReloadSkipped');\n            return;\n        }\n" + entry, 'avoid competing watchdog recovery');
+    code = replaceOnce(code,
+        'if (!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000)',
+        'if ((!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000) && !window.__reyohohoPlayerRecovery?.isProgrammaticPause?.(video))', 'recognize external programmatic pause');
     const setSrc = '            playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });';
     code = replaceOnce(code, setSrc,
         "            window.__reyohohoPlayerRecovery?.noteReload('vaft');\n" + setSrc, 'publish VAFT reload');

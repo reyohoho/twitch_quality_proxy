@@ -215,9 +215,13 @@
         lastWatchdogReloadAt: 0,
         ignorePauseUntil: 0,
         vaft: null,
+        isProgrammaticPause(video) {
+            return Date.now() < this.ignorePauseUntil || isRteRestarting(video);
+        },
         canReload(source) {
             const last = source === 'vaft' ? this.lastWatchdogReloadAt : this.lastReloadAt;
-            return enabled() && (!last || Date.now() - last >= COOLDOWN_MS);
+            return enabled() && !externalRecoveryBlocked(context().video)
+                && (!last || Date.now() - last >= COOLDOWN_MS);
         },
         noteReload(source) {
             this.lastReloadAt = Date.now();
@@ -265,12 +269,61 @@
         return player && state ? { player, state } : null;
     }
 
-    let observedVideo = null, userPauseIntent = false;
+    let observedVideo = null, observedPlayer = null, userPauseIntent = false;
+    let externalUntil = 0, externalResetPending = false, rteSuspended = false, rteBusySince = 0;
+    let deferredAudioRestore = null;
     let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
     let recoveryTimes = [], everPlayed = false, lastChannel = null;
     let neverStartedRecoveries = 0, channelUnavailable = false;
+    function noteExternalReset() {
+        // One grace period per failed start; repeated loadstart events are not progress.
+        if (externalResetPending) return;
+        externalResetPending = true;
+        externalUntil = Date.now() + initialSeconds * 1000;
+        recovery.ignorePauseUntil = Math.max(recovery.ignorePauseUntil, Date.now() + 2000);
+        frozenSince = 0;
+        lastTime = -1;
+        neverStartedRecoveries = 0;
+        channelUnavailable = false;
+    }
+    function onSourceReset() {
+        if (!enabled() || (recovery.lastReloadAt && Date.now() - recovery.lastReloadAt < COOLDOWN_MS)) return;
+        noteExternalReset();
+    }
+    function playerContainer(video) {
+        return video?.closest('.persistent-player, [data-a-target="video-player"], .video-player')
+            || video?.closest('.video-player__container') || null;
+    }
+    function isRteRewinding(video) {
+        const vod = playerContainer(video)?.querySelector('.rte-lr-vod-video');
+        return !!(vod?.isConnected && vod.getClientRects().length && getComputedStyle(vod).visibility !== 'hidden');
+    }
+    function isRteRestarting(video) {
+        const now = Date.now();
+        const busy = playerContainer(video)?.querySelector('.rte-restart-player-button[aria-busy="true"]');
+        if (!busy) rteBusySince = 0;
+        else if (!rteBusySince) rteBusySince = now;
+        // RTE's restart waits up to 20s; a stale busy button must not disable us forever.
+        return !!busy && now - rteBusySince < 20000;
+    }
+    function externalRecoveryBlocked(video) {
+        const now = Date.now();
+        const restarting = isRteRestarting(video);
+        if (isRteRewinding(video) || restarting) {
+            rteSuspended = true;
+            frozenSince = 0;
+            lastTime = -1;
+            return true;
+        }
+        if (rteSuspended) {
+            rteSuspended = false;
+            externalResetPending = false;
+            noteExternalReset();
+        }
+        return now < externalUntil;
+    }
     function onPause() {
-        const ownPause = Date.now() < recovery.ignorePauseUntil;
+        const ownPause = recovery.isProgrammaticPause(observedVideo);
         const vaftPause = recovery.vaft?.state.weJustPaused;
         if (!ownPause && (!vaftPause || Date.now() - vaftPause > 2000)) userPauseIntent = true;
     }
@@ -280,7 +333,10 @@
         if (observedVideo) {
             observedVideo.removeEventListener('pause', onPause);
             observedVideo.removeEventListener('play', onPlay);
+            observedVideo.removeEventListener('emptied', onSourceReset);
+            observedVideo.removeEventListener('loadstart', onSourceReset);
         }
+        const replaced = video && (observedVideo || everPlayed);
         observedVideo = video;
         userPauseIntent = !!(video?.paused && video.readyState >= 2 && Date.now() >= recovery.ignorePauseUntil);
         lastTime = -1;
@@ -288,6 +344,9 @@
         if (video) {
             video.addEventListener('pause', onPause);
             video.addEventListener('play', onPlay);
+            video.addEventListener('emptied', onSourceReset);
+            video.addEventListener('loadstart', onSourceReset);
+            if (replaced) onSourceReset();
         }
     }
     function context() {
@@ -296,6 +355,8 @@
         const player = ps?.player;
         const candidate = player?.getHTMLVideoElement?.();
         const video = candidate?.isConnected === false ? null : candidate || null;
+        if (player && observedPlayer && player !== observedPlayer) onSourceReset();
+        if (player) observedPlayer = player;
         observe(video);
         return { ps, player, video };
     }
@@ -350,19 +411,34 @@
         preserveSettings(c);
         recovery.noteReload('watchdog');
         const video = c.video, wasUnmuted = !video.muted, channel = channelKey();
-        let done = false;
+        let done = false, unmuteCurrent = wasUnmuted, unmuteOriginal = wasUnmuted;
         const restore = () => {
             if (done) return;
+            try {
+                if ((unmuteCurrent || unmuteOriginal) && channelKey() === channel && isRteRewinding(context().video)) {
+                    deferredAudioRestore = restore;
+                    return;
+                }
+            } catch (_) {}
+            if (deferredAudioRestore === restore) deferredAudioRestore = null;
             done = true;
             document.removeEventListener('canplay', listener, true);
             document.removeEventListener('playing', listener, true);
             document.removeEventListener('loadeddata', listener, true);
+            document.removeEventListener('volumechange', volumeListener, true);
             if (channelKey() !== channel) return;
             try {
                 const current = context().video;
-                if (current && wasUnmuted) current.muted = false;
-                if (wasUnmuted && video !== current && video.isConnected) video.muted = false;
+                if (current && unmuteCurrent) current.muted = false;
+                if (unmuteOriginal && video !== current && video.isConnected) video.muted = false;
             } catch (_) {}
+        };
+        const volumeListener = event => {
+            if (event.target.muted) return;
+            // Once another owner unmutes a video, later mute choices are no longer ours to undo.
+            if (event.target === video) unmuteOriginal = false;
+            if (event.target === context().video) unmuteCurrent = false;
+            if (!unmuteOriginal && !unmuteCurrent) restore();
         };
         const listener = event => {
             if (event.target === context().video) restore();
@@ -372,6 +448,7 @@
             document.addEventListener('canplay', listener, true);
             document.addEventListener('playing', listener, true);
             document.addEventListener('loadeddata', listener, true);
+            document.addEventListener('volumechange', volumeListener, true);
             setTimeout(restore, 4000);
         }
         try {
@@ -385,6 +462,7 @@
 
     setInterval(() => {
         try {
+            deferredAudioRestore?.();
             if (!enabled()) { frozenSince = 0; return; }
             const now = Date.now(), c = context();
             if (!c.player || !c.video || c.ps.state?.props?.content?.type !== 'live') {
@@ -394,6 +472,12 @@
             }
             const channel = channelKey();
             if (channel !== lastChannel) {
+                if (lastChannel !== null) {
+                    externalUntil = 0;
+                    externalResetPending = false;
+                    rteSuspended = false;
+                    rteBusySince = 0;
+                }
                 lastChannel = channel;
                 everPlayed = false;
                 frozenSince = 0;
@@ -402,11 +486,15 @@
                 channelUnavailable = false;
             }
             const video = c.video, time = video.currentTime;
+            const externalBlocked = externalRecoveryBlocked(video);
+            if (rteSuspended) return;
             const ahead = bufferAhead(video);
-            const advancing = lastTime >= 0 && Math.abs(time - lastTime) > 0.05;
+            const advancing = lastTime >= 0 && time - lastTime > 0.05;
             lastTime = time;
             if (advancing || video.ended) {
                 if (advancing) {
+                    externalResetPending = false;
+                    externalUntil = 0;
                     everPlayed = true;
                     neverStartedRecoveries = 0;
                     channelUnavailable = false;
@@ -435,7 +523,7 @@
                 lastLogAt = now;
                 snapshot('frozen ' + ((now - frozenSince) / 1000).toFixed(1) + 's (need ' + threshold + 's)', c);
             }
-            if (now - frozenSince >= threshold * 1000 && recovery.canReload('watchdog')) {
+            if (!externalBlocked && now - frozenSince >= threshold * 1000 && recovery.canReload('watchdog')) {
                 frozenSince = 0;
                 recover(c);
             }
@@ -780,7 +868,7 @@ function createWorkerScriptBlob(source, prefix) {
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.3';
+const VERSION = '2.8.4';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
@@ -3975,7 +4063,7 @@ function createMediaSequencer(log) {
                 if (video && !video.__tasIntentHooked) {
                     video.__tasIntentHooked = true;
                     video.addEventListener('pause', () => {
-                        if (!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000) {
+                        if ((!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000) && !window.__reyohohoPlayerRecovery?.isProgrammaticPause?.(video)) {
                             playerBufferState.userPauseIntent = true;
                         }
                     });
