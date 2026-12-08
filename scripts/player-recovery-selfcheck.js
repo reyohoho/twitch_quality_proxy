@@ -18,7 +18,7 @@ function extractFunction(code, name) {
     let depth = 0;
     for (let i = code.indexOf('{', start); i < code.length; i++) {
         if (code[i] === '{') depth++;
-        else if (code[i] === '}' && --depth === 0) return code.slice(start, i + 1);
+        else if (code[i] === '}' && --depth === 0) return (code.slice(start - 6, start) === 'async ' ? 'async ' : '') + code.slice(start, i + 1);
     }
     throw new Error('Unclosed function ' + name);
 }
@@ -42,7 +42,7 @@ function harness(options = {}) {
         volume: 0.7, isConnected: true, tagName: 'VIDEO', end: 100.5, bufferCount: 1,
         seekable: { length: 0 }
     });
-    video.buffered = { get length() { return video.bufferCount; }, end: () => video.end };
+    video.buffered = { get length() { return video.bufferCount; }, start: () => video.currentTime - 1, end: () => video.end };
     const player = {
         core: { state: { quality: { group: 'chunked' }, volume: 0.7 } },
         getHTMLVideoElement: () => video,
@@ -315,7 +315,20 @@ for (const auto of [true, undefined]) {
     h.player.getHTMLVideoElement = () => next;
     h.ctx.document.emit('canplay', next);
     assert.strictEqual(next.muted, false, 'restore audio on the replacement player-owned video');
+    assert.strictEqual(h.video.muted, false, 'undo our pre-mute on a still-connected original video');
     assert.strictEqual(h.video.listeners.get('pause').size, 0, 'old video listeners are removed');
+}
+
+// A buffered range after a gap cannot keep the current playhead alive.
+{
+    const h = harness(); h.normally();
+    const time = h.video.currentTime;
+    h.video.buffered = {
+        length: 2, start: i => i === 0 ? time - 1 : time + 2,
+        end: i => i === 0 ? time + 0.1 : time + 12
+    };
+    h.advance(9000);
+    assert.strictEqual(h.reloads.length, 1, 'a later buffered range must not hide a drained playhead');
 }
 
 // The exact maintained generator patch produces the shipping VAFT integration.
@@ -325,4 +338,59 @@ const clean = vaftSource.replace(bridge + '\n', '')
 assert.strictEqual(sync.applyPlayerRecoveryPatches(clean), vaftSource);
 assert(!vaftSource.includes('reyohohoStallWatchdog'));
 assert(!syncSource.includes('STALL_WATCHDOG'));
-console.log('player-recovery-selfcheck: ok');
+// Exercise the real content settings loader and storage-event handler.
+async function checkSettingsMirrors() {
+    const content = read('src/content.js');
+    const saved = new Map(), reloads = [];
+    let changed;
+    const context = vm.createContext({
+        console, localStorage: {
+            getItem: key => saved.get(key) ?? null,
+            setItem: (key, value) => saved.set(key, String(value))
+        },
+        storageAdapter: { get: async () => ({
+            extensionEnabled: true, vaftEnabled: true, stableLiveEnabled: true,
+            ircProxyEnabled: true, hideAudioOnlyEnabled: true
+        }) },
+        location: { reload: () => reloads.push(new Map(saved)) },
+        getProxyProvider: () => ({ id: 'auto' }), injectVAFT() {},
+        proxyProviderId: 'auto', panelCompact: false, extensionEnabled: true,
+        vaftEnabled: false, vaftInitialized: false, stableLiveEnabled: false,
+        ircProxyEnabled: false, hideAudioOnlyEnabled: false, ircProxyAvailable: true,
+        isExtension: true, api: { storage: { onChanged: { addListener: fn => { changed = fn; } } } },
+        updateAllPanels() {}, ircProxyState: () => ({}), proxyStatus: {},
+        dispatchIrcProxyDrop() {}, tubernetAdEnabled: false
+    });
+    for (const name of [
+        'isExtensionEnabledSync', 'isStableLiveEnabledSync', 'isIrcProxyEnabledSync',
+        'isIrcProxyAvailableSync', 'isHideAudioOnlyEnabledSync', 'saveStableLiveToLocalStorage',
+        'saveExtensionToLocalStorage', 'saveVaftToLocalStorage', 'saveIrcProxyEnabledToLocalStorage',
+        'saveHideAudioOnlyToLocalStorage', 'loadSettings'
+    ]) vm.runInContext(extractFunction(content, name), context);
+    const start = content.indexOf('    // Listen for storage changes (extensions)');
+    const end = content.indexOf('    // Main initialization', start);
+    assert(start >= 0 && end > start);
+    vm.runInContext(content.slice(start, end), context);
+    await context.loadSettings();
+    assert.strictEqual(reloads.length, 1);
+    for (const key of ['reyohoho_enabled', 'reyohoho_stable_live', 'reyohoho_vaft_enabled',
+        'reyohoho_irc_proxy_enabled', 'reyohoho_hide_audio_only']) {
+        assert.strictEqual(reloads[0].get(key), 'true', key + ' is mirrored before the document-start reload');
+    }
+    await context.loadSettings();
+    assert.strictEqual(reloads.length, 1, 'no reload loop once settings are mirrored');
+    changed({
+        extensionEnabled: { newValue: false }, vaftEnabled: { newValue: false },
+        stableLiveEnabled: { newValue: false }
+    }, 'local');
+    assert.strictEqual(saved.get('reyohoho_enabled'), 'false', 'master flag reaches MAIN-world recovery');
+    assert.strictEqual(saved.get('reyohoho_vaft_enabled'), 'false', 'VAFT flag reaches MAIN-world recovery');
+    assert.strictEqual(saved.get('reyohoho_stable_live'), 'false');
+    changed({ extensionEnabled: {}, vaftEnabled: {} }, 'local');
+    assert.strictEqual(saved.get('reyohoho_enabled'), 'true', 'removed master setting uses the enabled default');
+    assert.strictEqual(saved.get('reyohoho_vaft_enabled'), 'false', 'removed VAFT setting uses the disabled default');
+}
+checkSettingsMirrors().then(() => console.log('player-recovery-selfcheck: ok')).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

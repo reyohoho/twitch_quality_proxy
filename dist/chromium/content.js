@@ -957,18 +957,16 @@ function startObserver(getState) {
             
             const previousStableLive = isStableLiveEnabledSync();
             stableLiveEnabled = typeof result.stableLiveEnabled === 'boolean' ? result.stableLiveEnabled : previousStableLive;
-            // Restore document_start flags after site storage was cleared, before reloading once.
-            if (saveStableLiveToLocalStorage(stableLiveEnabled) && extensionEnabled && stableLiveEnabled !== previousStableLive) {
-                location.reload();
-                return;
-            }
+            // Mirror every document_start flag before the one-time reload.
+            const stableLiveNeedsReload = saveStableLiveToLocalStorage(stableLiveEnabled)
+                && extensionEnabled && stableLiveEnabled !== previousStableLive;
 
             if (typeof result.vaftEnabled === 'boolean') {
                 vaftEnabled = result.vaftEnabled;
                 // Sync to localStorage for next page load
                 saveVaftToLocalStorage(vaftEnabled);
                 // Inject if enabled and not yet injected
-                if (vaftEnabled && !vaftInitialized) {
+                if (vaftEnabled && !vaftInitialized && !stableLiveNeedsReload) {
                     injectVAFT();
                 }
             }
@@ -989,7 +987,11 @@ function startObserver(getState) {
 
             // Last known availability (refreshed by checkIrcProxyAvailability)
             ircProxyAvailable = isIrcProxyAvailableSync();
-            
+            if (stableLiveNeedsReload) {
+                location.reload();
+                return;
+            }
+
             console.log(`[ReYohoho] Loaded settings: enabled=${extensionEnabled}, vaft=${vaftEnabled}, ircProxy=${ircProxyEnabled} (available=${ircProxyAvailable}), hideAudioOnly=${hideAudioOnlyEnabled}`);
         } catch (e) {
             console.error('[ReYohoho] Error loading settings:', e);
@@ -1340,11 +1342,13 @@ function startObserver(getState) {
                     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => setPanelCompact(panel, panelCompact));
                 }
                 if (changes.extensionEnabled) {
-                    extensionEnabled = changes.extensionEnabled.newValue;
+                    extensionEnabled = changes.extensionEnabled.newValue !== false;
+                    saveExtensionToLocalStorage(extensionEnabled);
                     updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.vaftEnabled) {
-                    vaftEnabled = changes.vaftEnabled.newValue;
+                    vaftEnabled = changes.vaftEnabled.newValue === true;
+                    saveVaftToLocalStorage(vaftEnabled);
                     updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }
                 if (changes.ircProxyEnabled) {

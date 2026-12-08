@@ -127,12 +127,20 @@
     function isUserPaused(video) {
         return video.paused && (userPauseIntent || recovery.vaft?.state.userPauseIntent);
     }
+    function bufferAhead(video) {
+        for (let i = 0; i < video.buffered.length; i++) {
+            if (video.buffered.start(i) <= video.currentTime && video.currentTime <= video.buffered.end(i)) {
+                return video.buffered.end(i) - video.currentTime;
+            }
+        }
+        return 0;
+    }
     function snapshot(reason, c) {
         if (!verbose) return;
         const video = c.video;
-        const end = video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0;
+        const ahead = bufferAhead(video);
         console.log('[ReYohoho WD] ' + reason + ' | t=' + video.currentTime.toFixed(2)
-            + ' ahead=' + (end - video.currentTime).toFixed(2) + ' paused=' + video.paused
+            + ' ahead=' + ahead.toFixed(2) + ' paused=' + video.paused
             + ' readyState=' + video.readyState + ' hidden=' + document.hidden);
     }
     function preserveSettings(c) {
@@ -174,6 +182,7 @@
             try {
                 const current = context().video;
                 if (current && wasUnmuted) current.muted = false;
+                if (wasUnmuted && video !== current && video.isConnected) video.muted = false;
             } catch (_) {}
         };
         const listener = event => {
@@ -214,7 +223,7 @@
                 channelUnavailable = false;
             }
             const video = c.video, time = video.currentTime;
-            const end = video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0;
+            const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && Math.abs(time - lastTime) > 0.05;
             lastTime = time;
             if (advancing || video.ended) {
@@ -234,7 +243,7 @@
                 frozenSince = 0;
                 return;
             }
-            if (isUserPaused(video) || document.hidden || navigator.onLine === false || end - time >= 1.5) {
+            if (isUserPaused(video) || document.hidden || navigator.onLine === false || ahead >= 1.5) {
                 frozenSince = 0;
                 return;
             }
