@@ -1,5 +1,0 @@
-.env
-node_modules
-spool
-*.test.js
-README.md

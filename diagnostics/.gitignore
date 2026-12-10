@@ -1,5 +1,0 @@
-.env
-node_modules/
-spool/
-*.tar.gz
-__pycache__/
