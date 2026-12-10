@@ -66,9 +66,22 @@ assert(recorder.dropped > 0);
         navigator: {}, performance: { now: () => 0 }, location: { pathname: '/test' }, AbortSignal, addEventListener() {}, setInterval() {} });
     vm.runInContext(core + '\n' + pageHooks + '\ninstallDiagnosticHooks("main", false);', main);
     const workerEvents = [];
-    const worker = vm.createContext({ console: { ...quiet }, URL, performance: { now: () => 0 }, addEventListener() {}, setInterval() {},
+    const worker = vm.createContext({ console: { ...quiet }, URL, queueMicrotask, performance: { now: () => 0 }, addEventListener() {}, setInterval() {},
         fetch: () => Promise.reject(new TypeError('CDN unreachable')), postMessage: message => workerEvents.push(message.event) });
     assert.equal(typeof main.__rteDiagnosticWorkerSource, 'string');
+    let importAvailable = true;
+    const startupEvents = [];
+    const startupWorker = vm.createContext({ console: { ...quiet }, URL, queueMicrotask, performance: { now: () => 0 },
+        addEventListener() {}, setInterval() {},
+        postMessage(message) { startupEvents.push(message.event); importAvailable = false; },
+        importScripts() { assert(importAvailable, 'RTE must not revoke its bootstrap blob before importScripts runs'); }
+    });
+    vm.runInContext(main.__rteDiagnosticWorkerSource + '\nconsole.log("[AD DEBUG] hookWorkerFetch (vaft)");\nimportScripts("blob:bootstrap");', startupWorker);
+    await new Promise(setImmediate);
+    assert.equal(startupEvents.length, 1, 'startup diagnostics are still delivered after the original bootstrap');
+    startupWorker.postMessage = () => { throw Error('unavailable diagnostic bridge'); };
+    startupWorker.queueMicrotask = job => assert.doesNotThrow(job, 'deferred telemetry failures cannot escape into player code');
+    vm.runInContext('__rteDiagnostics.record("test", {});', startupWorker);
     vm.runInContext(main.__rteDiagnosticWorkerSource + '\nthis.failed = fetch("https://video-weaver.example.ttvnw.net/segment.ts").catch(() => {});', worker);
     await worker.failed;
     await new Promise(resolve => setImmediate(resolve));

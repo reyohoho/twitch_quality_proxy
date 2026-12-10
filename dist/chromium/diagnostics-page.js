@@ -177,7 +177,8 @@ function installDiagnosticHooks(source, network) {
     function send(event, critical = false) {
         if (Date.now() - windowAt > 60000) { budget = 0; criticalBudget = 0; windowAt = Date.now(); }
         if (critical ? ++criticalBudget > 32 : ++budget > 240) return;
-        if (worker) postMessage({ key: 'rte-diagnostic', event });
+        // RTE releases bootstrap blob URLs on the first message; let synchronous imports finish first.
+        if (worker) queueMicrotask(() => { try { postMessage({ key: 'rte-diagnostic', event }); } catch (_) {} });
         else if (!ready) { early.push(event); if (early.length > 64) early.shift(); }
         else window.dispatchEvent(new CustomEvent('rte-diagnostic', { detail: JSON.stringify(event) }));
     }
@@ -449,5 +450,5 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.10', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }

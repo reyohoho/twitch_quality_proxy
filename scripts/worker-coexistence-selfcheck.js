@@ -8,7 +8,10 @@ const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const stability = read('src/core/live-stability.js');
 const vaft = read('src/core/vaft.js');
 const header = read('src/platform/userscript/header.js');
-const wrapper = vaft.slice(vaft.indexOf('    function hookWindowWorker()'), vaft.indexOf('// ============================================', vaft.indexOf('    function hookWindowWorker()')));
+const diagnosticSetup = read('src/core/diagnostics.js') + '\n' + read('src/core/diagnostics-page.js')
+    + '\ninstallDiagnosticHooks("main", false);';
+const wrapper = vaft.slice(vaft.indexOf('    function hookWindowWorker()'), vaft.indexOf('// ============================================', vaft.indexOf('    function hookWindowWorker()')))
+    .replace('const newBlobStr = `', 'const newBlobStr = `\n                    ${window.__rteDiagnosticWorkerSource || \'\'}');
 function extract(name) {
     const start = vaft.indexOf('function ' + name + '(');
     let depth = 0;
@@ -137,6 +140,16 @@ async function browserCheck(rteSource, ffzSource) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rte-worker-coexistence-'));
     const modes = ['plain', 'vaft', 'stable', 'stable+vaft', 'userscript', 'userscript+vaft', 'userscript+stable', 'userscript+stable+vaft', ...(rteSource ? ['rte'] : []), ...(ffzSource ? ['ffz'] : [])];
     const cases = modes.flatMap(mode => [true, false].map(extraFirst => ({ mode, extraFirst })));
+    // Production minification renames this parameter; keep VAFT's source-string guard from rejecting the readable fixture.
+    const rteStartupSource = rteSource?.replaceAll('twitchBlobUrl', 'workerUrl');
+    if (rteStartupSource) {
+        for (const mode of ['vaft', 'stable+vaft', 'userscript+vaft', 'userscript+stable+vaft']) {
+            for (const rteFirst of [true, false]) cases.push({ mode, rteFirst, startupRace: true });
+        }
+    }
+    // Let the main thread process the diagnostic message before the worker imports the RTE blob.
+    const startupVaft = vaftSetup.replace('self.vaftHook = true;',
+        'self.vaftHook = true; console.log("[AD DEBUG] hookWorkerFetch (vaft)"); const until = Date.now() + 100; while (Date.now() < until) {}');
     const results = [];
     let browser, timer, complete, logs = '';
     const done = new Promise(resolve => { complete = resolve; });
@@ -166,9 +179,12 @@ async function browserCheck(rteSource, ffzSource) {
         if (!req.url.startsWith('/case?')) {
             res.end('<!doctype html>' + cases.map((_, i) => `<iframe src="/case?case=${i}"></iframe>`).join('')); return;
         }
-        const { mode, extraFirst } = cases[index];
-        const setups = [extraFirst ? extraSetup : '', mode === 'rte' ? rteSource : mode === 'ffz' ? ffzSource : stability,
-            mode.includes('userscript') ? userscriptSetup : '', mode.includes('vaft') ? vaftSetup : '', extraFirst ? '' : extraSetup];
+        const { mode, extraFirst, rteFirst, startupRace } = cases[index];
+        const setups = startupRace
+            ? [rteFirst ? rteStartupSource : '', diagnosticSetup, stability,
+                mode.includes('userscript') ? userscriptSetup : '', startupVaft, rteFirst ? '' : rteStartupSource]
+            : [extraFirst ? extraSetup : '', mode === 'rte' ? rteSource : mode === 'ffz' ? ffzSource : stability,
+                mode.includes('userscript') ? userscriptSetup : '', mode.includes('vaft') ? vaftSetup : '', extraFirst ? '' : extraSetup];
         const script = `
             const nativeWorkerString = Worker.toString();
             localStorage.setItem('reyohoho_stable_live', ${JSON.stringify(String(mode.includes('stable')))});
@@ -196,13 +212,14 @@ async function browserCheck(rteSource, ffzSource) {
         browser.stderr.on('data', data => { logs = (logs + data).slice(-5000); });
         await Promise.race([done, new Promise((_, reject) => { browser.once('error', reject); timer = setTimeout(() => reject(Error('Worker cases timed out: ' + JSON.stringify(results) + '\n' + logs)), 25000); })]);
         for (const result of results) {
-            const { mode, extraFirst } = cases[result.index];
-            const label = `${mode}: ${extraFirst ? 'Extra -> ours' : 'ours -> Extra'}`;
+            const { mode, extraFirst, rteFirst, startupRace } = cases[result.index];
+            const label = startupRace ? `startup: ${rteFirst ? 'RTE -> ' + mode : mode + ' -> RTE'}`
+                : `${mode}: ${extraFirst ? 'Extra -> ours' : 'ours -> Extra'}`;
             assert.equal(result.error, undefined, label + ': ' + result.error);
             assert.equal(result.started, true, label);
             if (mode.includes('stable')) assert.equal(result.stable, true, label);
             if (mode.includes('vaft')) assert(result.vaft || result.extra && result.vaftAction === 'preexisting', label + ': VAFT runs or explicitly defers to Extra');
-            if (mode === 'rte' || mode === 'ffz') assert.equal(result.vod, true, label);
+            if (mode === 'rte' || mode === 'ffz' || startupRace) assert.equal(result.vod, true, label);
             console.log('Chromium ' + label + ': OK' + (result.extraSkipped ? ' (Extra integrity guard)' : ''));
         }
     } finally {

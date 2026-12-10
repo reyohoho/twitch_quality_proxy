@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ReYohoho Twitch Proxy + VAFT
 // @namespace    https://github.com/reyohoho
-// @version      2.8.10
+// @version      2.8.11
 // @description  Прокси для Twitch с поддержкой 1080p/1440p; опция «Скрыть Audio Only» в настройках плеера
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
@@ -191,7 +191,8 @@ function installDiagnosticHooks(source, network) {
     function send(event, critical = false) {
         if (Date.now() - windowAt > 60000) { budget = 0; criticalBudget = 0; windowAt = Date.now(); }
         if (critical ? ++criticalBudget > 32 : ++budget > 240) return;
-        if (worker) postMessage({ key: 'rte-diagnostic', event });
+        // RTE releases bootstrap blob URLs on the first message; let synchronous imports finish first.
+        if (worker) queueMicrotask(() => { try { postMessage({ key: 'rte-diagnostic', event }); } catch (_) {} });
         else if (!ready) { early.push(event); if (early.length > 64) early.shift(); }
         else window.dispatchEvent(new CustomEvent('rte-diagnostic', { detail: JSON.stringify(event) }));
     }
@@ -463,7 +464,7 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', true);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.10', platform: 'userscript' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: 'userscript' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
 
 
@@ -2467,7 +2468,7 @@ function createWorkerScriptURL(source, prefix) {
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.10';
+const VERSION = '2.8.11';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",

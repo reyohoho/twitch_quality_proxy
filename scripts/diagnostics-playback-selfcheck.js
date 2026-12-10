@@ -155,7 +155,7 @@ function count(f, type) { return f.events.filter(e => e.type === type).length; }
 
     function worker(fetch) {
         const events = [];
-        const ctx = vm.createContext({ console: { ...quiet }, URL, fetch, performance: { now: () => 0 },
+        const ctx = vm.createContext({ console: { ...quiet }, URL, fetch, queueMicrotask, performance: { now: () => 0 },
             addEventListener() {}, setInterval() {}, postMessage(message) { events.push(message.event); } });
         vm.runInContext(loop.ctx.__rteDiagnosticWorkerSource, ctx);
         return { ctx, events };
@@ -210,6 +210,7 @@ function count(f, type) { return f.events.filter(e => e.type === type).length; }
     assert.equal(count(http, 'network.error'), 1, 'real HTTP failures remain errors');
     const thrown = new TypeError('sync failure'), sync = worker(() => { throw thrown; });
     assert.throws(() => sync.ctx.fetch('https://cdn.ttvnw.net/segment.ts'), error => error === thrown);
+    await settle();
     assert.equal(count(sync, 'network.error'), 1);
     const controller = new AbortController(); controller.abort();
     const aborted = worker(() => Promise.reject(undefined));
