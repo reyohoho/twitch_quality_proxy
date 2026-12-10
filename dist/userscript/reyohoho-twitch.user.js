@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ReYohoho Twitch Proxy + VAFT
 // @namespace    https://github.com/reyohoho
-// @version      2.8.4
+// @version      2.8.10
 // @description  Прокси для Twitch с поддержкой 1080p/1440p; опция «Скрыть Audio Only» в настройках плеера
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
@@ -11,6 +11,461 @@
 // @updateURL    https://github.com/reyohoho/twitch_quality_proxy/raw/refs/heads/universal/dist/userscript/reyohoho-twitch.user.js
 // @downloadURL  https://github.com/reyohoho/twitch_quality_proxy/raw/refs/heads/universal/dist/userscript/reyohoho-twitch.user.js
 // ==/UserScript==
+
+function createDiagnosticId() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Self-contained so the same recorder can run inside the existing player Workers.
+function createDiagnosticRecorder(source, emit) {
+    const events = [];
+    let dropped = 0;
+    function clean(value, depth = 0) {
+        if (value == null) return null;
+        if (typeof value === 'boolean') return value;
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value === 'string') return value
+            .replace(/https?:\/\/[^\s"'<>]+/gi, url => url.replace(/\/\/[^/@\s]+:[^/@\s]+@/, '//').split(/[?#]/)[0])
+            .replace(/\b(?:Bearer|OAuth)\s+[^\s,;"']+/gi, '[credential]')
+            .replace(/((?:["']?(?:access[_-]?token|auth(?:orization)?|auth-token|token|sig(?:nature)?|password|cookie|client[_-]?integrity|device[_-]?id)["']?)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+            .replace(/\b[A-Za-z0-9_+/=-]{48,}\b/g, '[opaque]')
+            .slice(0, 1200);
+        if (depth >= 4) return '[depth]';
+        if (value instanceof Error || (value && typeof value.stack === 'string')) {
+            return { name: clean(value.name), message: clean(value.message), stack: clean(value.stack) };
+        }
+        if (Array.isArray(value)) return value.slice(0, 24).map(v => clean(v, depth + 1));
+        if (typeof value !== 'object') return String(value).slice(0, 80);
+        const result = {};
+        for (const key of Object.keys(value).slice(0, 32)) {
+            if (/token|auth|cookie|password|secret|signature|^sig$|integrity|device.?id|^headers$|^body$|^value$|^__proto__$|^constructor$|^prototype$/i.test(key)) continue;
+            try { result[key.slice(0, 80)] = clean(value[key], depth + 1); } catch (_) {}
+        }
+        return result;
+    }
+    function record(type, data, at = Date.now()) {
+        try {
+            let safe = clean(data);
+            if (JSON.stringify(safe).length > 5000) safe = { truncated: true, summary: JSON.stringify(safe).slice(0, 1200) };
+            const event = { at, source: source.slice(0, 40), type: String(type).slice(0, 60), data: safe };
+            if (emit) emit(event);
+            else {
+                events.push(event);
+                if (events.length > 128) { events.shift(); dropped++; }
+            }
+        } catch (_) {}
+    }
+    function captureConsole() {
+        for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+            const original = console[level];
+            if (typeof original !== 'function') continue;
+            console[level] = function (...args) {
+                try {
+                    if (typeof args[0] === 'string' && /\[(?:ReYohoho|AD DEBUG)/i.test(args[0])) record('console.' + level, args);
+                } catch (_) {}
+                return Reflect.apply(original, this, args);
+            };
+        }
+    }
+    return { record, clean, captureConsole, events, get dropped() { return dropped; } };
+}
+
+// One bounded snapshot correlates route selection with the page's playback observation.
+function recordDiagnosticProxyCheck(recorder, attempt, result) {
+    try {
+        if (!recorder) return null;
+        const state = { attempt: attempt?.attempt || createDiagnosticId(), startedAt: attempt?.startedAt ?? Date.now(),
+            ...result, at: Date.now() };
+        recorder.proxyCheck = state;
+        recorder.record('proxy.selection', state);
+        return state;
+    } catch (_) { return null; }
+}
+
+function diagnosticNetworkUrl(raw) {
+    try {
+        const url = new URL(raw);
+        if (!/^https?:$/.test(url.protocol) || url.pathname === '/api/diagnostics/reports') return null;
+        if (!(url.hostname === 'twitch.tv' || url.hostname.endsWith('.twitch.tv')
+            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru')
+            || url.hostname.endsWith('.luminous.dev') || url.hostname.endsWith('.cdn-perfprod.com'))) return null;
+        // Paths are useful for playlist/segment correlation; query strings can contain account credentials.
+        return { host: url.hostname, path: url.pathname.slice(0, 400), kind: /usher\.ttvnw/.test(url.href) ? 'master'
+            : /\.m3u8$|\/playlist\//.test(url.pathname) ? 'playlist'
+            : /\.(?:ts|m4s|mp4|aac)$/.test(url.pathname) ? 'segment' : 'other' };
+    } catch (_) { return null; }
+}
+
+function createDiagnosticsDelivery(storage, request, endpoints, clock = Date.now) {
+    const PREFIX = 'rteDiagnosticReport:';
+    const ID_KEY = 'rteDiagnosticInstallation';
+    const TTL = 24 * 60 * 60 * 1000;
+    let active = false, serial = Promise.resolve();
+    function exclusive(fn) {
+        const task = serial.then(fn, fn);
+        serial = task.catch(() => {});
+        return task;
+    }
+    async function pending() {
+        const all = await storage.get(null);
+        const items = [];
+        for (const [key, item] of Object.entries(all)) {
+            if (!key.startsWith(PREFIX)) continue;
+            if (!item?.report || clock() - item.report.createdAt > TTL) await storage.remove(key);
+            else items.push({ key, ...item });
+        }
+        return items.sort((a, b) => a.report.createdAt - b.report.createdAt);
+    }
+    async function installationId() {
+        const settings = await storage.get([ID_KEY]);
+        const id = settings[ID_KEY] || createDiagnosticId();
+        if (!settings[ID_KEY]) await storage.set({ [ID_KEY]: id });
+        return id;
+    }
+    async function enqueue(input) {
+        return exclusive(async () => {
+            const report = { ...input, installationId: await installationId() };
+            const bytes = new TextEncoder().encode(JSON.stringify(report)).length;
+            if (bytes > 64 * 1024 || !/^[\da-f-]{36}$/i.test(report.id)) throw new Error('Invalid diagnostic report');
+            const items = await pending();
+            while (items.length >= 32) await storage.remove(items.shift().key);
+            await storage.set({ [PREFIX + report.id]: { report, attempts: 0, nextAt: 0 } });
+            return true;
+        });
+    }
+    async function drain() {
+        if (active) return;
+        active = true;
+        try {
+            // One bounded batch per wake-up keeps service-worker work below its lifetime limits.
+            const items = (await pending()).filter(i => i.nextAt <= clock()).slice(0, 2);
+            for (const item of items) {
+                let accepted = false;
+                const offset = parseInt(item.report.installationId.slice(0, 4), 16) % endpoints.length;
+                for (let i = 0; i < endpoints.length; i++) {
+                    const controller = new AbortController();
+                    const timeout = setTimeout(() => controller.abort(), 4000);
+                    try {
+                        const response = await request(endpoints[(offset + i) % endpoints.length], {
+                            method: 'POST', body: JSON.stringify(item.report),
+                            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+                            // Ordinary CORS, not privileged cross-origin access requiring new host permissions.
+                            mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal
+                        });
+                        if (!response.ok) continue;
+                        const ack = await response.json();
+                        if (ack.accepted === true && ack.id === item.report.id) { accepted = true; break; }
+                    } catch (_) { /* The next first-party server may be reachable. */ }
+                    finally { clearTimeout(timeout); }
+                }
+                await exclusive(async () => {
+                    if (accepted) await storage.remove(item.key);
+                    else {
+                        const current = await storage.get([item.key]);
+                        if (!current[item.key]) return;
+                        const attempts = Math.min(item.attempts + 1, 12);
+                        const nextAt = clock() + Math.min(3600000, 30000 * 2 ** attempts) + Math.floor(Math.random() * 10000);
+                        await storage.set({ [item.key]: { report: item.report, attempts, nextAt } });
+                    }
+                });
+            }
+        } finally { active = false; }
+    }
+    return { enqueue, drain, getInstallationId: () => exclusive(installationId) };
+}
+
+
+
+// This bootstrap runs in MAIN world before the existing fetch/Worker hooks.
+function installDiagnosticHooks(source, network) {
+    if (globalThis.__rteDiagnosticHooks) return;
+    globalThis.__rteDiagnosticHooks = true;
+    const worker = typeof document === 'undefined';
+    let ready = worker, budget = 0, criticalBudget = 0, windowAt = Date.now();
+    const early = [];
+    function send(event, critical = false) {
+        if (Date.now() - windowAt > 60000) { budget = 0; criticalBudget = 0; windowAt = Date.now(); }
+        if (critical ? ++criticalBudget > 32 : ++budget > 240) return;
+        if (worker) postMessage({ key: 'rte-diagnostic', event });
+        else if (!ready) { early.push(event); if (early.length > 64) early.shift(); }
+        else window.dispatchEvent(new CustomEvent('rte-diagnostic', { detail: JSON.stringify(event) }));
+    }
+    const recorder = createDiagnosticRecorder(source, event => send(event,
+        !worker && /^(?:recovery\.(?:reload|progress|unconfirmed)|proxy\.(?:route|playback(?:-error)?)|video\.recovered)$/.test(event.type)));
+    globalThis.__rteDiagnostics = recorder;
+    recorder.captureConsole();
+    addEventListener('error', event => recorder.record('javascript.error', {
+        message: event.message, file: event.filename, line: event.lineno, column: event.colno, error: event.error
+    }));
+    addEventListener('unhandledrejection', event => recorder.record('javascript.rejection', event.reason));
+
+    const counts = new Map();
+    function count(data) {
+        const key = data.host + ':' + data.kind + ':' + (data.status ?? data.error ?? 'resource') + ':' + (data.responseType || '');
+        let c = counts.get(key);
+        if (!c) {
+            if (counts.size >= 64) return;
+            c = { host: data.host, kind: data.kind, status: data.status, error: data.error, responseType: data.responseType, count: 0, totalMs: 0, maxMs: 0, bytes: 0 };
+            counts.set(key, c);
+        }
+        c.count++;
+        c.totalMs += data.ms || 0;
+        c.maxMs = Math.max(c.maxMs, data.ms || 0);
+        c.bytes += data.bytes || 0;
+    }
+    if (network && typeof fetch === 'function') {
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = function (input, init) {
+            const url = diagnosticNetworkUrl(typeof input === 'string' ? input : input?.url || input?.href);
+            const start = performance.now();
+            const mode = init?.mode || input?.mode || 'cors';
+            const signal = init?.signal || input?.signal;
+            function failure(error) {
+                if (signal?.aborted && signal.reason === 'rte-proxy-selected') return;
+                const data = { ...url, phase: 'headers', mode, aborted: !!signal?.aborted,
+                    error: typeof error?.name === 'string' ? error.name : signal?.aborted ? 'AbortError' : 'UnknownError',
+                    message: typeof error === 'string' ? error : typeof error?.message === 'string' ? error.message : String(error),
+                    ms: Math.round(performance.now() - start) };
+                count(data);
+                recorder.record('network.error', data);
+            }
+            let result;
+            try { result = Reflect.apply(realFetch, this, arguments); }
+            catch (error) { if (url) failure(error); throw error; }
+            if (url) {
+                // Observe headers only: never clone/consume a media body or change the returned promise.
+                Promise.resolve(result).then(response => {
+                    const data = { ...url, phase: 'headers', mode, responseType: response.type, status: response.status, ms: Math.round(performance.now() - start) };
+                    count(data);
+                    if (response.type === 'opaque' || response.type === 'opaqueredirect') recorder.record('network.opaque', data);
+                    else if (!response.ok) recorder.record('network.error', data);
+                }, failure).catch(() => {});
+            }
+            return result;
+        };
+    }
+    try {
+        const observer = new PerformanceObserver(list => {
+            for (const entry of list.getEntries()) {
+                const url = diagnosticNetworkUrl(entry.name);
+                if (!url) continue;
+                const data = { ...url, phase: 'resource', ms: Math.round(entry.duration), bytes: entry.encodedBodySize,
+                    transferBytes: entry.transferSize, firstByteMs: Math.round(entry.responseStart - entry.startTime),
+                    timingRestricted: entry.responseStart === 0, initiator: entry.initiatorType };
+                count(data);
+                if (entry.duration > 2000 || url.kind === 'master') recorder.record('network.resource', data);
+            }
+        });
+        observer.observe({ type: 'resource', buffered: true });
+    } catch (_) {}
+    setInterval(() => {
+        if (counts.size) recorder.record('network.summary', [...counts.values()]);
+        counts.clear();
+    }, 30000);
+    if (worker) return;
+
+    window.addEventListener('rte-diagnostics-ready', () => {
+        ready = true;
+        for (const event of early.splice(0)) window.dispatchEvent(new CustomEvent('rte-diagnostic', { detail: JSON.stringify(event) }));
+    });
+    // Function declarations must be visible to the worker bootstrap.
+    globalThis.__rteDiagnosticWorkerSource = ';(() => { try {\n' + createDiagnosticRecorder.toString() + '\n'
+        + diagnosticNetworkUrl.toString() + '\n(' + installDiagnosticHooks.toString() + ')("worker", true);\n} catch (_) {} })();\n';
+    const OriginalWorker = window.Worker;
+    let workerSequence = 0;
+    if (OriginalWorker) {
+        class DiagnosticWorker extends OriginalWorker {
+            constructor(url, options) {
+                super(url, options);
+                try {
+                    this.__rteWorkerId = ++workerSequence;
+                    this.addEventListener('error', event => recorder.record('worker.error', {
+                        message: event.message, file: event.filename, line: event.lineno,
+                        workerId: this.__rteWorkerId, hooks: this.__rteWorkerHooks || {}, module: options?.type === 'module'
+                    }));
+                    this.addEventListener('message', event => {
+                        if (event.data?.key === 'rte-diagnostic' && event.data.event) send(event.data.event);
+                    });
+                } catch (_) {}
+            }
+        }
+        Object.defineProperty(DiagnosticWorker, 'toString', { value: () => 'function Worker() { [native code] }' });
+        window.Worker = DiagnosticWorker;
+    }
+
+    recorder.record('environment', {
+        userAgent: navigator.userAgent, platform: navigator.platform, language: navigator.language,
+        hardwareConcurrency: navigator.hardwareConcurrency, deviceMemory: navigator.deviceMemory,
+        connection: navigator.connection && { effectiveType: navigator.connection.effectiveType, downlink: navigator.connection.downlink, rtt: navigator.connection.rtt, saveData: navigator.connection.saveData },
+        capabilities: { readableStream: typeof ReadableStream !== 'undefined', abortAny: typeof AbortSignal.any === 'function', worker: !!OriginalWorker }
+    });
+    let previous = performance.now(), path = location.pathname, startedAt = performance.now(), firstPlaying = false;
+    let observed = null, stallAt = 0, lastVideoTime = -1, lastFrames = -1, hasPlayed = false, stalled = false, overlay = '';
+    const observedVideos = new WeakSet();
+    let proxyObservation = null, lastProxyAttempt = null;
+    function finishProxyPlayback(outcome, reason) {
+        if (!proxyObservation) return;
+        const pending = proxyObservation;
+        proxyObservation = null;
+        recorder.record(outcome === 'stalled' ? 'proxy.playback-error' : 'proxy.playback', {
+            attempt: pending.attempt, outcome, reason, ms: Math.round(performance.now() - pending.started),
+            changed: pending.changed, video: snapshot(mainVideo())
+        });
+    }
+    window.addEventListener('rte-proxy-check', event => {
+        try {
+            if (typeof event.detail !== 'string' || event.detail.length > 2000) return;
+            const check = JSON.parse(event.detail);
+            if (!check.observe || !/^[a-f0-9-]{36}$/i.test(check.attempt) || !Number.isFinite(check.at)
+                || Math.abs(Date.now() - check.at) > 60000 || !['active', 'direct', 'error', 'disabled'].includes(check.status)) return;
+            if (check.status === 'disabled') { finishProxyPlayback('unobserved', 'disabled'); return; }
+            if (check.attempt === lastProxyAttempt) return;
+            finishProxyPlayback('unobserved', 'superseded');
+            lastProxyAttempt = check.attempt;
+            proxyObservation = { attempt: check.attempt, changed: !!check.changed, started: performance.now(),
+                eligibleSince: null, time: -1, frames: -1, ticks: 0, video: null };
+            recorder.record('proxy.route', { attempt: check.attempt, status: check.status, proxy: check.proxy,
+                live: check.live, failed: check.failed, changed: !!check.changed });
+        } catch (_) {}
+    });
+    function observeProxyPlayback(video, state, now) {
+        const pending = proxyObservation;
+        if (!pending) return;
+        const blocked = !state || !state.mainPlayer ? 'no-main-video' : state.hidden ? 'hidden'
+            : state.online === false ? 'offline' : state.paused ? 'paused'
+            : state.seeking || state.ended || state.rteRewind || state.rteRestart ? 'external-control' : null;
+        if (!blocked) {
+            if (pending.eligibleSince === null) pending.eligibleSince = now;
+            const sameVideo = pending.video === video;
+            const hasFrames = state.width > 0 && state.height > 0 && Number.isFinite(state.totalFrames) && pending.frames >= 0;
+            const timeAdvanced = sameVideo && state.time - pending.time > 0.05;
+            const advancing = state.readyState >= 2 && !state.error && timeAdvanced
+                && (!hasFrames || state.totalFrames > pending.frames);
+            pending.ticks = advancing ? pending.ticks + 1 : 0;
+            if (advancing || !sameVideo) pending.eligibleSince = now;
+            if (pending.ticks >= 2) { finishProxyPlayback('progress', 'primary-video-advancing'); return; }
+            if (now - pending.eligibleSince >= 45000) { finishProxyPlayback('stalled', 'no-primary-video-progress'); return; }
+        } else {
+            pending.eligibleSince = null;
+            pending.ticks = 0;
+        }
+        pending.video = video;
+        pending.time = state?.time ?? -1;
+        pending.frames = state?.totalFrames ?? -1;
+        if (now - pending.started >= 60000) finishProxyPlayback('unobserved', blocked || 'insufficient-observation');
+    }
+    function mainVideo() {
+        return document.querySelector('.video-player video:not(.rte-lr-vod-video)')
+            || document.querySelector('[data-a-target="video-player"] video:not(.rte-lr-vod-video)');
+    }
+    function resetProgress() {
+        stallAt = 0; lastVideoTime = -1; lastFrames = -1; hasPlayed = false; stalled = false;
+    }
+    function checkNavigation(now) {
+        if (path === location.pathname) return;
+        recorder.record('navigation', { from: path, to: location.pathname });
+        path = location.pathname; startedAt = now; firstPlaying = false; resetProgress();
+        finishProxyPlayback('unobserved', 'navigation');
+    }
+    function recordStart(video) {
+        const now = performance.now();
+        checkNavigation(now);
+        if (video === observed) hasPlayed = true;
+        if (firstPlaying || video !== mainVideo()) return;
+        firstPlaying = true;
+        recorder.record('video.start', { ms: Math.round(now - startedAt) });
+    }
+    document.addEventListener('playing', event => {
+        if (event.target?.tagName === 'VIDEO') recordStart(event.target);
+    }, true);
+    function snapshot(video) {
+        if (!video) return null;
+        let ahead = 0;
+        for (let i = 0; i < video.buffered.length; i++) {
+            if (video.buffered.start(i) <= video.currentTime && video.currentTime <= video.buffered.end(i)) ahead = video.buffered.end(i) - video.currentTime;
+        }
+        let quality;
+        try { quality = video.getVideoPlaybackQuality?.(); } catch (_) {}
+        const edge = video.seekable.length ? video.seekable.end(video.seekable.length - 1) : null;
+        const recovery = window.__reyohohoPlayerRecovery;
+        return { time: video.currentTime, ahead, readyState: video.readyState, networkState: video.networkState,
+            paused: video.paused, seeking: video.seeking, ended: video.ended, muted: video.muted, rate: video.playbackRate,
+            width: video.videoWidth, height: video.videoHeight, totalFrames: quality?.totalVideoFrames, droppedFrames: quality?.droppedVideoFrames,
+            error: video.error && { code: video.error.code, message: video.error.message },
+            mainPlayer: video === mainVideo(),
+            liveDelay: video.readyState >= 2 && edge !== null && edge < 2 ** 30 && edge >= video.currentTime ? edge - video.currentTime : null,
+            hidden: document.hidden, online: navigator.onLine, inAdBreak: recovery?.vaft?.state?.inAdBreak,
+            lastReloadAt: recovery?.lastReloadAt,
+            rteRewind: !!document.querySelector('.rte-lr-vod-video'),
+            rteRestart: !!document.querySelector('.rte-restart-player-button[aria-busy="true"]') };
+    }
+    globalThis.__rteDiagnosticVideo = () => snapshot(observed);
+    setInterval(() => {
+        try {
+            const now = performance.now();
+            const lagMs = Math.max(0, Math.round(now - previous - 5000));
+            previous = now;
+            checkNavigation(now);
+            const video = mainVideo() || document.querySelector('video:not(.rte-lr-vod-video)');
+            if (video && !observedVideos.has(video)) {
+                observedVideos.add(video);
+                recorder.record('video.attached', {});
+                for (const type of ['loadstart', 'loadedmetadata', 'playing', 'waiting', 'stalled', 'pause', 'seeking', 'seeked', 'ended', 'error', 'emptied']) {
+                    video.addEventListener(type, () => {
+                        recorder.record('video.' + type, snapshot(video));
+                        if (type === 'loadstart' || type === 'emptied') {
+                            if (video === observed) resetProgress();
+                        }
+                        if (type === 'playing') recordStart(video);
+                    });
+                }
+            }
+            if (observed !== video) resetProgress();
+            observed = video;
+            const state = snapshot(video);
+            recorder.record('video.sample', { ...state, lagMs, path, noVideo: !video });
+            observeProxyPlayback(video, state, now);
+            if (video) {
+                if (state.totalFrames > 0 || (video.readyState >= 2 && video.currentTime > 0)) hasPlayed = true;
+                const framesAdvanced = state.totalFrames > lastFrames;
+                const timeChanged = Math.abs(video.currentTime - lastVideoTime) > 0.05;
+                const frozen = !video.paused && !video.seeking && !video.ended && !document.hidden
+                    && navigator.onLine !== false && !state.rteRewind && !state.rteRestart
+                    && lastVideoTime >= 0 && !timeChanged && !framesAdvanced;
+                if (frozen) {
+                    if (!stallAt) stallAt = now - 5000;
+                    if (!stalled && now - stallAt >= 8000) {
+                        stalled = true;
+                        recorder.record(hasPlayed ? 'video.freeze' : 'video.startup-stall', { ...state, ms: Math.round(now - stallAt) });
+                    }
+                } else {
+                    if (stalled && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2
+                        && !state.rteRewind && !state.rteRestart && (video.currentTime - lastVideoTime > 0.05 || framesAdvanced)) {
+                        recorder.record('video.recovered', { ...state, ms: Math.round(now - stallAt) });
+                    }
+                    stallAt = 0; stalled = false;
+                }
+                lastVideoTime = video.currentTime;
+                lastFrames = state.totalFrames ?? -1;
+            }
+            const message = document.querySelector('[data-a-target="player-overlay-content"]')?.textContent?.trim().slice(0, 400) || '';
+            if (message !== overlay) { overlay = message; if (message) recorder.record('player.overlay', { message }); }
+        } catch (error) { recorder.record('diagnostics.observation-error', error); }
+    }, 5000);
+    for (const type of ['online', 'offline', 'visibilitychange']) {
+        (type === 'visibilitychange' ? document : window).addEventListener(type, () => recorder.record('page.' + type, { hidden: document.hidden, online: navigator.onLine }));
+    }
+}
+
+try { installDiagnosticHooks('main', true);
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.10', platform: 'userscript' });
+} catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
+
 
 (function () {
     'use strict';
@@ -169,8 +624,8 @@
     const originalWorker = window.Worker;
     window.Worker = function (scriptURL, options) {
         if (!new.target) throw new TypeError('Worker requires new');
-        // Skip if extension is disabled
-        if (!extensionEnabled) {
+        // Skip disabled and module workers: this bootstrap uses classic importScripts.
+        if (!extensionEnabled || options?.type === 'module') {
             return Reflect.construct(originalWorker, [scriptURL, options], new.target);
         }
 
@@ -190,7 +645,7 @@
 
             const russiaOnlyJsonLiteral = JSON.stringify(Array.from(RUSSIA_ONLY_CHANNELS));
 
-            const proxyCode = `
+            const proxyCode = (window.__rteDiagnosticWorkerSource || '') + `
                 (function() {
                     const PROXY_URL = ${JSON.stringify(proxyRoute)};
                     const AUTH_TOKEN = '${authTokenNow}';
@@ -270,11 +725,16 @@
                 })();
             `;
 
-            const blob = createWorkerScriptBlob(workerCode, proxyCode);
-            const newBlobURL = URL.createObjectURL(blob);
+            const patched = createWorkerScriptURL(workerCode, proxyCode);
+            let worker;
+            try { worker = Reflect.construct(originalWorker, [patched.url, options], new.target); }
+            catch (error) { patched.revoke(); throw error; }
+            worker.addEventListener('message', patched.revoke, { once: true });
+            worker.addEventListener('error', patched.revoke, { once: true });
+            const terminate = worker.terminate;
+            worker.terminate = function () { patched.revoke(); return terminate.call(this); };
 
             console.log('[ReYohoho] Created patched worker with proxy hooks');
-            const worker = Reflect.construct(originalWorker, [newBlobURL, options], new.target);
 
             // Listen for intercept messages from worker
             worker.addEventListener('message', function (e) {
@@ -380,13 +840,20 @@
     (async function findBestProxy() {
         if (!extensionEnabled) return;
         await null; // the shared helpers and constants below this header exist after this tick
-        const order = savedProvider.base ? [savedProvider.base, ...PROXY_SERVERS.filter((s) => s !== savedProvider.base)] : PROXY_SERVERS;
-        const base = (await findAvailableProxy(order)) || '';
-        const live = await findLiveProvider(getProxyProvider(savedProvider.id), base);
+        const provider = getProxyProvider(savedProvider.id);
+        const cachedProxy = localStorage.getItem('reyohoho_last_available_proxy');
+        const order = proxyServersFor(provider, cachedProxy);
+        const attempt = recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, null, { status: 'checking' });
+        let probeResult = { failed: 0 };
+        const base = (await findAvailableProxy(order, result => { probeResult = result; })) || '';
+        const live = await findLiveProvider(provider, base);
         proxyRoute = base;
         liveRoute = live ? live.live : '';
         localStorage.setItem('reyohoho_proxy_url', proxyRoute);
         localStorage.setItem('reyohoho_live_url', liveRoute);
+        if (provider.id === 'auto' && base) localStorage.setItem('reyohoho_last_available_proxy', base);
+        recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: base || live ? 'active' : 'direct',
+            proxy: base || null, live: live?.id || null, failed: probeResult.failed, changed: false, observe: probeResult.failed > 0 });
         console.log('[ReYohoho] Route: proxy ' + (proxyRoute || 'direct') + ', live ' + (live ? live.id : '-'));
     })();
 })();
@@ -602,8 +1069,16 @@
                 && (!last || Date.now() - last >= COOLDOWN_MS);
         },
         noteReload(source) {
+            try {
+                if (pendingRecovery) finishRecovery('unconfirmed', 'superseded');
+                const video = context().video;
+                pendingRecovery = { source, attempt: ++recoveryAttempt, at: Date.now(), channel: channelKey(), video,
+                    time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0 };
+                window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload });
+            } catch (_) { pendingRecovery = null; }
             this.lastReloadAt = Date.now();
             this.ignorePauseUntil = this.lastReloadAt + 2000;
+            userPauseIntent = false;
             frozenSince = 0;
             lastTime = -1;
             if (source === 'watchdog') this.lastWatchdogReloadAt = this.lastReloadAt;
@@ -652,6 +1127,39 @@
     let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
     let recoveryTimes = [], everPlayed = false, lastChannel = null;
     let neverStartedRecoveries = 0, channelUnavailable = false;
+    let pendingRecovery = null, recoveryAttempt = 0;
+    function finishRecovery(outcome, reason) {
+        const pending = pendingRecovery;
+        pendingRecovery = null;
+        try {
+            window.__rteDiagnostics?.record('recovery.' + outcome, {
+                source: pending.source, attempt: pending.attempt, ms: Date.now() - pending.at, reason
+            });
+        } catch (_) {}
+    }
+    function totalFrames(video) {
+        try { return video?.getVideoPlaybackQuality?.().totalVideoFrames; } catch (_) { return undefined; }
+    }
+    function observeRecovery(video, blocked) {
+        const pending = pendingRecovery;
+        if (!pending) return;
+        if (pending.channel !== channelKey()) { finishRecovery('unconfirmed', 'navigation'); return; }
+        if (!enabled()) { finishRecovery('unconfirmed', 'disabled'); return; }
+        if (blocked || (video && isUserPaused(video))) { finishRecovery('unconfirmed', 'external-control'); return; }
+        if (!video) {
+            if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
+            return;
+        }
+        const frames = totalFrames(video);
+        const hasFrames = video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(frames) && Number.isFinite(pending.frames);
+        const progressing = video === pending.video && video.currentTime - pending.time > 0.05
+            && (!hasFrames || frames > pending.frames)
+            && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2;
+        pending.ticks = progressing ? pending.ticks + 1 : 0;
+        pending.video = video; pending.time = video.currentTime; pending.frames = frames;
+        if (pending.ticks >= 2) finishRecovery('progress', 'primary-video-advancing');
+        else if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
+    }
     function noteExternalReset() {
         // One grace period per failed start; repeated loadstart events are not progress.
         if (externalResetPending) return;
@@ -702,6 +1210,7 @@
     function onPause() {
         const ownPause = recovery.isProgrammaticPause(observedVideo);
         const vaftPause = recovery.vaft?.state.weJustPaused;
+        if (observedVideo?.error?.code >= 2) return;
         if (!ownPause && (!vaftPause || Date.now() - vaftPause > 2000)) userPauseIntent = true;
     }
     function onPlay() { userPauseIntent = false; }
@@ -832,9 +1341,14 @@
 
     setInterval(() => {
         try {
-            if (!enabled()) { frozenSince = 0; return; }
+            if (!enabled()) {
+                frozenSince = 0;
+                if (pendingRecovery) finishRecovery('unconfirmed', 'disabled');
+                return;
+            }
             const now = Date.now(), c = context();
             if (!c.player || !c.video || c.ps.state?.props?.content?.type !== 'live') {
+                observeRecovery(null, false);
                 lastTime = -1;
                 frozenSince = 0;
                 return;
@@ -856,6 +1370,7 @@
             }
             const video = c.video, time = video.currentTime;
             const externalBlocked = externalRecoveryBlocked(video);
+            observeRecovery(video, rteSuspended);
             if (rteSuspended) return;
             const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && time - lastTime > 0.05;
@@ -879,7 +1394,8 @@
                 frozenSince = 0;
                 return;
             }
-            if (isUserPaused(video) || document.hidden || navigator.onLine === false || ahead >= 1.5) {
+            const mediaFailed = video.error?.code >= 2;
+            if (isUserPaused(video) || document.hidden || navigator.onLine === false || (!mediaFailed && ahead >= 1.5)) {
                 frozenSince = 0;
                 return;
             }
@@ -1046,6 +1562,9 @@ function createStableLiveFetch(realFetch) {
             function finish(winner, error) {
                 if (settled) return;
                 settled = true;
+                if (hedgeStarted || error) {
+                    try { globalThis.__rteDiagnostics?.record('stable.segment', { url: request.url, hedgeStarted, wonByHedge: !!winner?.hedge, error: error?.name }); } catch (_) {}
+                }
                 clearTimeout(deadline);
                 request.signal.removeEventListener('abort', onAbort);
                 buffering--;
@@ -1150,7 +1669,7 @@ function createStableLiveFetch(realFetch) {
 }
 
 // Insert after the directive prologue, otherwise an original "use strict" stops being a directive.
-function createWorkerScriptBlob(source, prefix) {
+function createWorkerScriptURL(source, prefix) {
     const trivia = /^(?:\s|\/\/[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/;
     let end = source.startsWith('#!') ? (source.indexOf('\n') + 1 || source.length) : 0;
     while (true) {
@@ -1165,7 +1684,14 @@ function createWorkerScriptBlob(source, prefix) {
             && !/^(?:[([.`*/%<>=&|^,?:]|\+(?!\+)|-(?!-)|in\b|instanceof\b)/.test(source.slice(next)))) end = after;
         else break;
     }
-    return new Blob([source.slice(0, end), '\n;\n', prefix, source.slice(end)], { type: 'application/javascript' });
+    const sourceUrl = URL.createObjectURL(new Blob([source.slice(0, end), '\n;\n', prefix, source.slice(end)], { type: 'application/javascript' }));
+    let url;
+    const revoke = () => { URL.revokeObjectURL(sourceUrl); if (url) URL.revokeObjectURL(url); };
+    try {
+        // AdGuard Extra extracts the first single-quoted string as an importScripts URL.
+        url = URL.createObjectURL(new Blob([`importScripts('${sourceUrl}');`], { type: 'application/javascript' }));
+        return { url, revoke };
+    } catch (error) { revoke(); throw error; }
 }
 
 (function installStableLive() {
@@ -1178,10 +1704,10 @@ function createWorkerScriptBlob(source, prefix) {
     window.fetch = createStableLiveFetch(window.fetch.bind(window));
     const OriginalWorker = window.Worker;
     if (!OriginalWorker) return;
-    const prefix = `/* reyohoho-stable-live-worker */\nif (!self.__reyohohoStableLive) {\nself.__reyohohoStableLive = true;\nself.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self));\n}\n`;
+    const prefix = (window.__rteDiagnosticWorkerSource || '') + `/* reyohoho-stable-live-worker */\nif (!self.__reyohohoStableLive) {\nself.__reyohohoStableLive = true;\nself.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self));\n}\n`;
     class StableWorker extends OriginalWorker {
         constructor(url, options) {
-            let blobUrl;
+            let patched;
             try {
                 const parsed = new URL(url, location.href);
                 if (parsed.protocol === 'blob:' && /^https:\/\/(?:[^/]+\.)?twitch\.tv$/.test(parsed.origin)
@@ -1190,19 +1716,23 @@ function createWorkerScriptBlob(source, prefix) {
                     xhr.open('GET', parsed.href, false);
                     xhr.send();
                     if (xhr.responseText && !xhr.responseText.includes('/* reyohoho-stable-live-worker */')) {
-                        blobUrl = URL.createObjectURL(createWorkerScriptBlob(xhr.responseText, prefix));
+                        patched = createWorkerScriptURL(xhr.responseText, prefix);
                     }
                 }
             } catch (_) { /* Leave an unreadable worker untouched. */ }
-            try { super(blobUrl || url, options); }
+            try { super(patched?.url || url, options); }
             catch (error) {
-                if (!blobUrl) throw error;
-                URL.revokeObjectURL(blobUrl);
+                if (!patched) throw error;
+                patched.revoke();
                 super(url, options);
                 return;
             }
-            if (blobUrl) {
-                const revoke = () => URL.revokeObjectURL(blobUrl);
+            if (patched) {
+                try {
+                    this.__rteWorkerHooks = { ...this.__rteWorkerHooks, stable: 'injected' };
+                    window.__rteDiagnostics?.record('worker.hook', { workerId: this.__rteWorkerId, mode: 'stable', action: 'injected' });
+                } catch (_) {}
+                const revoke = patched.revoke;
                 this.addEventListener('message', revoke, { once: true });
                 this.addEventListener('error', revoke, { once: true });
                 const terminate = this.terminate;
@@ -1292,7 +1822,48 @@ function createWorkerScriptBlob(source, prefix) {
     font-variant-numeric: tabular-nums;
 }
 
-/* Status pill: text from JS, dot from currentColor */
+/* ---------- Diagnostic support ID ---------- */
+
+.reyohoho-diag {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 6px 8px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--rh-border);
+}
+
+.reyohoho-diag-id {
+    width: 100%;
+    min-width: 0;
+    padding: 4px;
+    border: 1px solid var(--rh-border-strong);
+    border-radius: 4px;
+    background: var(--rh-sunken);
+    color: var(--rh-text);
+    font-family: monospace;
+    font-size: 11px;
+    user-select: text;
+}
+
+.reyohoho-diag-copy {
+    min-inline-size: 24px;
+    min-block-size: 28px;
+    padding: 4px 8px;
+    border: 1px solid var(--rh-border-strong);
+    border-radius: 4px;
+    background: var(--rh-hover);
+    color: var(--rh-text);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.reyohoho-diag-copy:disabled { opacity: 0.5; cursor: default; }
+.reyohoho-diag-copy:focus-visible, .reyohoho-diag-id:focus-visible { outline: 2px solid var(--rh-accent-hover); outline-offset: 2px; }
+.reyohoho-diag > .reyohoho-row-desc { grid-column: 1 / -1; }
+
+/* Status pill: text from JS, dot from CSS (data-status). */
 .reyohoho-proxy-status {
     display: inline-flex;
     align-items: center;
@@ -1896,7 +2467,7 @@ function createWorkerScriptBlob(source, prefix) {
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.4';
+const VERSION = '2.8.10';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
@@ -1924,6 +2495,8 @@ const PROXY_PROVIDERS = [
     // TTV LOL API: the query is percent-encoded into the path, a plain one gets HTTP 500.
     { id: 'perfprod-as', label: 'PerfProd AS', live: 'https://lb-as.cdn-perfprod.com/playlist/{channel}.m3u8%3Fplatform%3Dweb%26allow_source%3Dtrue%26allow_audio_only%3Dtrue%26fast_bread%3Dtrue' }
 ];
+const DIAGNOSTICS_ENDPOINTS = Array.from({ length: 7 }, (_, i) => `https://rtp-anal${i + 1}.rte.net.ru/api/diagnostics/reports`);
+
 const PROVIDER_CHECK_CHANNEL = 'lofigirl'; // live 24/7, so a probe always has a playlist to return
 const PROVIDER_CHECK_TIMEOUT = 8000;
 
@@ -1932,8 +2505,9 @@ function getProxyProvider(id) {
 }
 
 // ReYohoho servers to try, the picked one first.
-function proxyServersFor(provider) {
-    return provider && provider.base ? [provider.base, ...PROXY_SERVERS.filter((s) => s !== provider.base)] : PROXY_SERVERS;
+function proxyServersFor(provider, lastAvailableProxy) {
+    const preferred = provider?.base || (provider?.id === 'auto' && PROXY_SERVERS.includes(lastAvailableProxy) ? lastAvailableProxy : null);
+    return preferred ? [preferred, ...PROXY_SERVERS.filter(s => s !== preferred)] : PROXY_SERVERS;
 }
 
 // Best variant of a master playlist as Twitch names it ("1440p60", "1080p"), or null.
@@ -1954,13 +2528,16 @@ function maxQualityOf(master) {
 // even when the origin is dead). The user's token goes to ReYohoho servers
 // only (in a header, out of URLs and logs), as playback sends it there.
 // Resolves { ok, ms, country, quality } or { ok: false, code }.
-async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '') {
+async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '', signal) {
     const url = provider.live
         ? provider.live.replace('{channel}', channel)
         : provider.base + 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true';
     const headers = authToken && provider.base ? { 'X-Auth-Token': authToken } : {};
     const started = Date.now();
     const ctrl = new AbortController();
+    const cancel = () => ctrl.abort(signal.reason);
+    if (signal?.aborted) return { ok: false, code: 'cancelled' };
+    signal?.addEventListener('abort', cancel, { once: true });
     const tid = setTimeout(() => ctrl.abort(), PROVIDER_CHECK_TIMEOUT);
     // Firefox MV2 content scripts get a NetworkError for hosts outside the manifest
     // permissions (even with CORS *); content.fetch sends it as the page, like Chrome.
@@ -1974,9 +2551,10 @@ async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, au
         const m = text.match(/USER-COUNTRY(?:",VALUE=|=)"([A-Z]{2})"/);
         return { ok: true, ms: Date.now() - started, country: m ? m[1] : null, quality: maxQualityOf(text) };
     } catch (e) {
-        return { ok: false, code: 0 };
+        return { ok: false, code: signal?.aborted ? 'cancelled' : 0 };
     } finally {
         clearTimeout(tid);
+        signal?.removeEventListener('abort', cancel);
     }
 }
 
@@ -2164,22 +2742,65 @@ const IRC_PROXY_CHECK_TIMEOUT = 3000;
 // ReYohoho Twitch Proxy - Proxy Checker
 // ============================================
 
+// Read only already-granted origins; a readable empty jar is not a permission failure.
+async function getTwitchAuthCookie(cookies, permissions) {
+    let readable = false, lastError, found = null;
+    const origins = [];
+    for (const url of ['https://www.twitch.tv/', 'https://twitch.tv/']) {
+        const result = { origin: url, lookup: 'not-checked', granted: null };
+        origins.push(result);
+        if (found) continue;
+        try {
+            const cookie = await cookies.get({ url, name: 'auth-token' });
+            readable = true;
+            result.lookup = cookie?.value ? 'present' : 'absent';
+            if (cookie?.value) found = cookie;
+        } catch (error) { result.lookup = 'error'; lastError = error; }
+    }
+    // Record only outcomes and relevant grants, never cookie objects or arbitrary browser errors.
+    try {
+        if (globalThis.__rteDiagnostics) {
+            let apiGranted = null;
+            if (permissions?.contains) {
+                try { apiGranted = await permissions.contains({ permissions: ['cookies'] }); } catch (_) {}
+                for (const result of origins) {
+                    try { result.granted = await permissions.contains({ origins: [result.origin + '*'] }); } catch (_) {}
+                }
+            }
+            const state = { result: found ? 'present' : readable ? 'absent' : 'unreadable', apiGranted, origins, checkedAt: Date.now() };
+            globalThis.__rteDiagnostics.sessionAccess = state;
+            globalThis.__rteDiagnostics.record('session.access', state);
+        }
+    } catch (_) {}
+    if (!readable) throw lastError;
+    return found;
+}
+
 // A ReYohoho server is usable when /proxy/status answers and its playlist
 // builds aren't at the in-flight cap: past it the server answers playlists
 // with 503 at once, while plain relays (the old HEAD google.com check) still pass.
-async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT) {
+async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT, signal) {
     console.log(`[ReYohoho] Checking proxy: ${proxyUrl}`);
-    try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const controller = new AbortController();
+    let selectionAborted = false;
+    const abortForSelection = () => {
+        selectionAborted = true;
+        controller.abort(signal.reason);
+    };
+    if (signal) {
+        if (signal.aborted) abortForSelection();
+        else signal.addEventListener('abort', abortForSelection, { once: true });
+    }
+    const timeoutId = setTimeout(() => controller.abort(), timeout);
 
+    try {
         const response = await fetch(proxyUrl + "proxy/status", {
             cache: "no-store",
             mode: "cors",
             signal: controller.signal
         });
         const status = response.ok ? await response.json() : null;
-        clearTimeout(timeoutId);
+        if (selectionAborted) return false;
 
         const load = status && status.overload;
         // 90%: a sample at the cap misses the 503s right after it, the cap is hit in bursts.
@@ -2188,26 +2809,61 @@ async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT) {
         console.log(`[ReYohoho] Proxy ${proxyUrl} status: ${isAvailable ? "Available" : "Unavailable"} (${response.status}${load ? `, inflight ${load.inflight}/${load.maxInflight}` : ""})`);
         return isAvailable;
     } catch (error) {
+        if (selectionAborted) return false;
         console.error(`[ReYohoho] Proxy ${proxyUrl} check failed:`, error.name, error.message);
         return false;
+    } finally {
+        clearTimeout(timeoutId);
+        if (signal) signal.removeEventListener('abort', abortForSelection);
     }
 }
 
-// All checked at once (a hung server costs one timeout, not one each), the
-// first usable one in `servers` order wins.
-async function findAvailableProxy(servers = PROXY_SERVERS) {
+// Starts ordered probes 100ms apart so a quick preferred result avoids needless checks.
+function staggeredChecks(items, check) {
+    const controller = new AbortController();
+    const timers = [];
+    const checks = items.map((item, index) => new Promise((resolve) => {
+        const start = () => {
+            timers[index] = undefined;
+            if (controller.signal.aborted) return resolve();
+            check(item, controller.signal).then(resolve);
+        };
+        if (index) timers[index] = setTimeout(start, index * 100);
+        else start();
+    }));
+    return {
+        checks,
+        cancel() {
+            controller.abort('rte-proxy-selected');
+            for (const timer of timers) if (timer !== undefined) clearTimeout(timer);
+        }
+    };
+}
+
+// Staggered to avoid starting spares when the preferred server answers quickly;
+// the first usable one in `servers` order still wins.
+async function findAvailableProxy(servers = PROXY_SERVERS, onResult) {
     console.log("[ReYohoho] Starting search for available proxy...");
 
-    const checks = servers.map((s) => checkSingleProxy(s));
-    for (let i = 0; i < servers.length; i++) {
-        if (await checks[i]) {
-            console.log(`[ReYohoho] Found available proxy: ${servers[i]}`);
-            return servers[i];
+    const scheduled = staggeredChecks(servers, (server, signal) => checkSingleProxy(server, PROXY_CHECK_TIMEOUT, signal));
+    let selected = null;
+    let failed = 0;
+    try {
+        for (let i = 0; i < servers.length; i++) {
+            if (await scheduled.checks[i]) {
+                selected = servers[i];
+                console.log(`[ReYohoho] Found available proxy: ${selected}`);
+                return selected;
+            }
+            failed++;
         }
-    }
 
-    console.warn("[ReYohoho] No available proxy found");
-    return null;
+        console.warn("[ReYohoho] No available proxy found");
+        return null;
+    } finally {
+        scheduled.cancel();
+        try { onResult?.({ selected, failed }); } catch (_) {}
+    }
 }
 
 // Third-party provider for live playlists: the picked one while it answers,
@@ -2218,14 +2874,18 @@ async function findLiveProvider(picked, reyohohoBase) {
     const order = PROXY_PROVIDERS
         .filter((p) => p.live && (p === picked || !reyohohoBase))
         .sort((a, b) => (b === picked) - (a === picked));
-    const checks = order.map((p) => checkProxyProvider(p));
-    for (let i = 0; i < order.length; i++) {
-        const r = await checks[i];
-        // 404 = up, only the probe channel is offline; 403/429/5xx/no answer = can't serve us
-        if (r.ok || r.code === 404) return order[i];
-        console.warn(`[ReYohoho] Live provider ${order[i].id} unavailable (${r.code})`);
+    const scheduled = staggeredChecks(order, (provider, signal) => checkProxyProvider(provider, undefined, '', signal));
+    try {
+        for (let i = 0; i < order.length; i++) {
+            const r = await scheduled.checks[i];
+            // 404 = up, only the probe channel is offline; 403/429/5xx/no answer = can't serve us
+            if (r.ok || r.code === 404) return order[i];
+            console.warn(`[ReYohoho] Live provider ${order[i].id} unavailable (${r.code})`);
+        }
+        return null;
+    } finally {
+        scheduled.cancel();
     }
-    return null;
 }
 
 
@@ -2364,6 +3024,39 @@ function setPanelCompact(panel, compact) {
     button.title = label;
 }
 
+async function setupDiagnosticId(panel, getId) {
+    const field = panel.querySelector('.reyohoho-diag-id');
+    const button = panel.querySelector('.reyohoho-diag-copy');
+    const status = panel.querySelector('.reyohoho-diag-status');
+    button.disabled = true;
+    let timer, lastMessage = '';
+    const copy = async () => {
+        let message;
+        try {
+            await navigator.clipboard.writeText(field.value);
+            message = 'Diag ID скопирован';
+        } catch (_) {
+            field.focus(); field.select();
+            message = 'Не удалось скопировать. ID выделен — скопируйте вручную';
+        }
+        clearTimeout(timer);
+        status.textContent = message === lastMessage ? message + ' ' : message;
+        lastMessage = status.textContent;
+        timer = setTimeout(() => { status.textContent = ''; }, 5000);
+    };
+    field.id = 'reyohoho-diag-' + createDiagnosticId();
+    button.setAttribute('command', '--copy');
+    button.setAttribute('commandfor', field.id);
+    if ('CommandEvent' in window) field.addEventListener('command', copy);
+    else button.addEventListener('click', copy);
+    try {
+        const id = await getId?.();
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) throw Error('Unavailable ID');
+        field.value = id;
+        button.disabled = false;
+    } catch (_) { field.value = 'Недоступен'; }
+}
+
 function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle, onStableLiveToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
@@ -2468,6 +3161,14 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         </label>
       </div>
     </div>
+    <div class="reyohoho-diag">
+      <label class="reyohoho-row-text">Diag ID
+        <input class="reyohoho-diag-id" type="text" readonly spellcheck="false" value="Получение…" aria-label="Diag ID для поиска диагностических отчётов">
+      </label>
+      <button type="button" class="reyohoho-diag-copy" disabled>Копировать Diag ID</button>
+      <span class="reyohoho-row-desc">При обращении в поддержку пришлите этот ID и время проблемы</span>
+      <span class="reyohoho-diag-status reyohoho-row-desc" role="status"></span>
+    </div>
     <div class="reyohoho-links">
       <a href="https://t.me/reyohoho_twitch_ext" target="_blank" rel="noopener noreferrer" class="reyohoho-tg-link">
         <svg class="reyohoho-tg-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>
@@ -2480,6 +3181,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
     </div>
   `;
 
+    setupDiagnosticId(panel, callbacks.getDiagnosticId);
     setPanelCompact(panel, callbacks.panelCompact === true);
     panel.querySelector('.reyohoho-panel-toggle').addEventListener('click', () => {
         const compact = !panel.classList.contains('reyohoho-compact');
@@ -2737,6 +3439,85 @@ function startObserver(getState) {
 
 
 
+function startContentDiagnostics({ api, userscript, version, getContext }) {
+    const recorder = createDiagnosticRecorder('content');
+    const sessionId = createDiagnosticId();
+    let environment = { userAgent: navigator.userAgent, platform: navigator.platform }, video = null, lastReport = 0, flushing = false, errorTimer;
+    if (!userscript) recorder.captureConsole();
+    const pageStorage = {
+        async get(keys) {
+            const result = {};
+            const names = keys || Object.keys(localStorage).filter(k => k.startsWith('rteDiagnostic'));
+            for (const key of names) {
+                const value = localStorage.getItem(key);
+                if (value != null) { try { result[key] = JSON.parse(value); } catch (_) {} }
+            }
+            return result;
+        },
+        async set(data) { for (const [key, value] of Object.entries(data)) localStorage.setItem(key, JSON.stringify(value)); },
+        async remove(key) { localStorage.removeItem(key); }
+    };
+    const delivery = userscript ? createDiagnosticsDelivery(pageStorage, fetch.bind(globalThis), DIAGNOSTICS_ENDPOINTS) : null;
+    async function flush(reason = 'periodic') {
+        if (flushing) return;
+        flushing = true;
+        const events = recorder.events.splice(0);
+        try {
+            const detailed = reason === 'error' || reason === 'settings' || reason === 'recovery';
+            const selected = detailed ? events.slice() : events.filter(event => event.at >= lastReport
+                && /summary|error|rejection|freeze|startup-stall|recovery|recovered|overlay|opaque|^proxy\.|^video\.start$/.test(event.type)).slice(-32);
+            const report = { schema: 1, id: createDiagnosticId(), installationId: sessionId, sessionId,
+                createdAt: Date.now(), version, platform: userscript ? 'userscript' : api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chromium',
+                reason, context: recorder.clean({ ...getContext(), environment, video, droppedEvents: recorder.dropped }), events: selected };
+            while (new TextEncoder().encode(JSON.stringify(report)).length > 48000 && report.events.length) report.events.shift();
+            const accepted = userscript ? await delivery.enqueue(report)
+                : (await api.runtime.sendMessage({ type: 'diagnosticReport', report }))?.accepted;
+            if (!accepted) throw new Error('Diagnostic report was not queued');
+            recorder.events.unshift(...events.slice(-64));
+            recorder.events.splice(0, Math.max(0, recorder.events.length - 128));
+            lastReport = report.createdAt;
+            if (delivery) delivery.drain().catch(() => {});
+        } catch (_) {
+            recorder.events.unshift(...events);
+            recorder.events.splice(0, Math.max(0, recorder.events.length - 128));
+        } finally { flushing = false; }
+    }
+    window.addEventListener('rte-diagnostic', event => {
+        try {
+            if (typeof event.detail !== 'string' || event.detail.length > 12000) return;
+            const entry = JSON.parse(event.detail);
+            if (!entry || typeof entry.type !== 'string' || !['main', 'worker'].includes(entry.source)) return;
+            if (entry.type === 'environment') environment = recorder.clean(entry.data);
+            if (entry.type === 'bootstrap') environment.pageBootstrap = recorder.clean(entry.data);
+            if (entry.type === 'video.sample') video = recorder.clean(entry.data);
+            recorder.record(entry.type, { origin: entry.source, detail: entry.data }, Date.now());
+            const recoveryEvent = entry.type === 'video.recovered' || /^(?:recovery|proxy)\./.test(entry.type);
+            if ((recoveryEvent || /error|rejection|freeze|startup-stall|overlay/.test(entry.type)) && !errorTimer) {
+                const delay = Math.max(1000, 15001 - (Date.now() - lastReport));
+                errorTimer = setTimeout(() => { errorTimer = null; flush(recoveryEvent ? 'recovery' : 'error'); }, delay);
+            }
+        } catch (_) {}
+    });
+    // Let the content script finish initialization before reading its context.
+    queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('rte-diagnostics-ready'));
+        flush('startup');
+    });
+    setInterval(() => flush(), 5 * 60000);
+    if (delivery) {
+        setInterval(() => delivery.drain().catch(() => {}), 60000);
+        window.addEventListener('online', () => delivery.drain().catch(() => {}));
+    }
+    // Queue an acknowledged report before navigation; don't depend solely on unload delivery.
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flush('hidden'); });
+    window.addEventListener('pagehide', () => flush('pagehide'));
+    return { flush, recorder, async getId() {
+        if (delivery) return delivery.getInstallationId();
+        const response = await api.runtime.sendMessage({ type: 'getDiagnosticId' });
+        return response?.installationId;
+    } };
+}
+
 
 (function() {
     'use strict';
@@ -2782,6 +3563,17 @@ function startObserver(getState) {
     let proxyProviderId = 'auto';
     const providerChecks = {};
     const PROVIDER_CHECK_TTL = 5 * 60 * 1000;
+    let diagnostics;
+    try { diagnostics = startContentDiagnostics({
+        api, userscript: isUserscript, version: VERSION,
+        getContext: () => ({ path: location.pathname,
+            settings: { extensionEnabled, vaftEnabled, stableLiveEnabled, ircProxyEnabled, ircProxyAvailable, hideAudioOnlyEnabled, proxyProviderId },
+            appliedFlags: { extensionEnabled: isExtensionEnabledSync(), vaftEnabled: isVaftEnabledSync(), stableLiveEnabled: isStableLiveEnabledSync() },
+            proxyStatus, providerChecks })
+    }); } catch (error) {
+        console.warn('[ReYohoho] Diagnostics unavailable:', error.name);
+        diagnostics = { async flush() {} };
+    }
 
     // Check extension enabled synchronously from localStorage
     function isExtensionEnabledSync() {
@@ -3211,7 +4003,8 @@ function startObserver(getState) {
             constructor(twitchBlobUrl, options) {
                 let isTwitchWorker = false;
                 try {
-                    isTwitchWorker = new URL(twitchBlobUrl).origin.endsWith('.twitch.tv');
+                    const parsed = new URL(twitchBlobUrl);
+                    isTwitchWorker = parsed.protocol === 'blob:' && /^https:\\/\\/(?:[^/]+\\.)?twitch\\.tv$/.test(parsed.origin) && options?.type !== 'module';
                 } catch {}
                 if (!isTwitchWorker) {
                     super(twitchBlobUrl, options);
@@ -3229,8 +4022,14 @@ function startObserver(getState) {
                 // Blob already carries our hooks: re-injecting would install
                 // hookWorkerFetch twice and double-process every m3u8 response.
                 // Reuse it as-is, but still register below so its messages are heard.
-                const alreadyHooked = prefetchedWorkerJs.includes('hookWorkerFetch');
+                const alreadyHooked = prefetchedWorkerJs.includes('/* reyohoho-vaft-worker-v1 */') || prefetchedWorkerJs.includes('hookWorkerFetch');
                 const newBlobStr = \`
+                    \${window.__rteDiagnosticWorkerSource || ''}
+                    /* reyohoho-vaft-worker-v1 */
+                    ;(() => {
+                    if (self.__rteVaftWorkerHook) return;
+                    const previousFetch = self.fetch;
+                    try {
                     const pendingFetchRequests = new Map();
                     \${hasAdTags.toString()}
                     \${getMatchedAdSignifiers.toString()}
@@ -3246,12 +4045,10 @@ function startObserver(getState) {
                     \${getAccessToken.toString()}
                     \${gqlRequest.toString()}
                     \${parseAttributes.toString()}
-                    \${getWasmWorkerJs.toString()}
                     \${getServerTimeFromM3u8.toString()}
                     \${replaceServerTimeInM3u8.toString()}
                     \${pruneStreamInfos.toString()}
                     \${createStreamInfo.toString()}
-                    const workerString = getWasmWorkerJs('\${twitchBlobUrl.replaceAll("'", "%27")}');
                     declareOptions(self);
                     if (!self.__tasPruneInterval) {
                         self.__tasPruneInterval = setInterval(pruneStreamInfos, 5 * 60 * 1000);
@@ -3344,10 +4141,14 @@ function startObserver(getState) {
                         }
                     });
                     hookWorkerFetch();
-                    // Guard the eval — malformed workerString shouldn't silently break
-                    // Twitch's player logic without a diagnostic. Worker stays alive on
-                    // throw (vaft hooks installed above), but Twitch's logic wouldn't run.
-                    try { eval(workerString); } catch (e) { console.error('[AD DEBUG] Worker eval failed — Twitch player logic not loaded:', e); }
+                    self.__rteVaftWorkerHook = true;
+                    } catch (error) {
+                        self.fetch = previousFetch;
+                        console.warn('[ReYohoho] VAFT worker bootstrap failed, using original fetch:', error);
+                    }
+                    })();
+                    // Keep the original script outside our lexical scope, including its directive prologue.
+                    (0, eval)(\${JSON.stringify(prefetchedWorkerJs)});
                 \`;
                 if (alreadyHooked) {
                     super(twitchBlobUrl, options);
@@ -3361,6 +4162,10 @@ function startObserver(getState) {
                     injectedBlobUrl = URL.createObjectURL(new Blob([newBlobStr]));
                     super(injectedBlobUrl, options);
                 }
+                try {
+                    this.__rteWorkerHooks = { ...this.__rteWorkerHooks, vaft: alreadyHooked ? 'preexisting' : 'injected' };
+                    window.__rteDiagnostics?.record('worker.hook', { workerId: this.__rteWorkerId, mode: 'vaft', action: this.__rteWorkerHooks.vaft });
+                } catch (_) {}
                 twitchWorkers.length = 0;
                 twitchWorkers.push(this);
                 this.addEventListener('message', (e) => {
@@ -3407,6 +4212,9 @@ function startObserver(getState) {
                 this.addEventListener('error', (e) => {
                     if (crashed) return;
                     crashed = true;
+                    const recovery = window.__reyohohoPlayerRecovery;
+                    if (recovery ? !recovery.canReload('worker')
+                        : playerBufferState.lastReloadAt && Date.now() - playerBufferState.lastReloadAt < 15000) return;
                     console.log('[AD DEBUG] IVS WASM worker crashed: ' + ((e && e.message) || 'unknown error') + ' — triggering hard reload to recover');
                     try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
                         console.log('[AD DEBUG] Worker crash recovery failed: ' + err.message);
@@ -3648,15 +4456,18 @@ function createMediaSequencer(log) {
         }
 
         const first = kept[0].seq;
+        // Another quality may still serve older mapped segments and their boundaries.
+        const oldest = Math.min(first, ...outSeq.values());
         for (const d of [...discontinuities]) {
-            if (d < first) {
+            if (d < oldest) {
                 discontinuities.delete(d);
                 discontinuityBase++;
             }
         }
+        const playlistDiscontinuityBase = discontinuityBase + [...discontinuities].filter(d => d < first).length;
 
         const out = [...header, '#EXT-X-MEDIA-SEQUENCE:' + first];
-        if (discontinuityBase > 0) out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + discontinuityBase);
+        if (playlistDiscontinuityBase > 0) out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + playlistDiscontinuityBase);
         let lastMap = null;
         for (const s of kept) {
             if (discontinuities.has(s.seq)) out.push('#EXT-X-DISCONTINUITY');
@@ -4048,6 +4859,9 @@ function createMediaSequencer(log) {
         let inCueOut = false;
         const liveSegments = [];
         const lines = textStr.split(/\\r?\\n/);
+        // URI-only recovery cannot preserve an fMP4 fragment's initialization map.
+        const hasMap = lines.some(line => line.startsWith('#EXT-X-MAP:'));
+        if (hasMap) streamInfo.RecoverySegments = [];
         const newAdUrl = 'https://twitch.tv';
         // Log ad tracking attribute names once per stream (helps identify new beacons)
         if (!streamInfo.HasLoggedAdAttributes) {
@@ -4167,7 +4981,7 @@ function createMediaSequencer(log) {
         }
         // Cache live segments for recovery (plus the MEDIA-SEQUENCE of the oldest cached segment,
         // so the player accepts injected recovery segments as the correct position in the stream)
-        if (liveSegments.length > 0) {
+        if (liveSegments.length > 0 && !hasMap) {
             streamInfo.RecoverySegments = liveSegments.slice(-6);
             const seq = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\\d+)/) || [])[1]);
             if (!isNaN(seq)) {
@@ -4196,7 +5010,7 @@ function createMediaSequencer(log) {
                 return streamInfo.LastCleanNativeM3U8;
             }
             // Fallback: per-segment recovery cache (existing behavior)
-            if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
+            if (!hasMap && streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
                 console.log('[AD DEBUG] All segments stripped — restoring ' + streamInfo.RecoverySegments.length + ' recovery segments');
                 if (streamInfo.RecoveryStartSeq !== undefined) {
                     for (let j = 0; j < lines.length; j++) {
@@ -4268,6 +5082,7 @@ function createMediaSequencer(log) {
     function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
         const encodingsLines = encodingsM3u8.split(/\\r?\\n/);
         const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);
+        const targetCodec = videoCodecFamily(resolutionInfo.Codecs);
         let matchedResolutionUrl = null;
         let matchedFrameRate = false;
         let closestResolutionUrl = null;
@@ -4281,6 +5096,7 @@ function createMediaSequencer(log) {
             const nextLine = encodingsLines[i + 1]?.trim();
             if (encodingsLines[i].startsWith('#EXT-X-STREAM-INF') && nextLine && !nextLine.startsWith('#') && (nextLine.includes('.m3u8') || nextLine.includes('://'))) {
                 const attributes = parseAttributes(encodingsLines[i]);
+                if (targetCodec !== 'unknown' && videoCodecFamily(attributes['CODECS']) !== targetCodec) continue;
                 const resolution = attributes['RESOLUTION'];
                 const frameRate = attributes['FRAME-RATE'];
                 if (resolution) {
@@ -4300,7 +5116,7 @@ function createMediaSequencer(log) {
                 }
             }
         }
-        return closestResolutionUrl;
+        return matchedResolutionUrl || closestResolutionUrl;
     }
     // Core ad-blocking logic: detect ads in m3u8, fetch backup streams, strip ad segments
     async function processM3U8(url, textStr, realFetch) {
@@ -4686,6 +5502,7 @@ function createMediaSequencer(log) {
                     if (encodingsM3u8) {
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
+                            if (!streamM3u8Url) continue;
                             const streamM3u8Response = await realFetch(streamM3u8Url);
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();
@@ -6359,6 +7176,7 @@ function createMediaSequencer(log) {
             // Last known availability (refreshed by checkIrcProxyAvailability)
             ircProxyAvailable = isIrcProxyAvailableSync();
             if (stableLiveNeedsReload) {
+                await diagnostics.flush('settings');
                 location.reload();
                 return;
             }
@@ -6383,6 +7201,7 @@ function createMediaSequencer(log) {
             }
             
             // Reload to apply changes
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving extension state:', e);
@@ -6399,6 +7218,7 @@ function createMediaSequencer(log) {
             console.log(`[ReYohoho] VAFT ${enabled ? 'enabled' : 'disabled'}`);
             
             // Reload to apply changes (VAFT needs to be injected before page loads)
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving VAFT state:', e);
@@ -6410,6 +7230,7 @@ function createMediaSequencer(log) {
             await storageAdapter.set({ stableLiveEnabled: enabled });
             saveStableLiveToLocalStorage(enabled);
             stableLiveEnabled = enabled;
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving stable live mode:', e);
@@ -6449,6 +7270,7 @@ function createMediaSequencer(log) {
             await storageAdapter.set({ hideAudioOnlyEnabled: enabled });
             saveHideAudioOnlyToLocalStorage(enabled);
             console.log(`[ReYohoho] Hide audio_only ${enabled ? 'enabled' : 'disabled'}`);
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving hideAudioOnly state:', e);
@@ -6470,6 +7292,7 @@ function createMediaSequencer(log) {
                 localStorage.setItem('reyohoho_live_url', provider.live || '');
             }
             console.log(`[ReYohoho] Playlist server: ${provider.id}`);
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving playlist server:', e);
@@ -6506,7 +7329,8 @@ function createMediaSequencer(log) {
     // skipping fresh or running checks; repaints as each answers.
     function checkProviders(list) {
         const channel = currentChannel() || PROVIDER_CHECK_CHANNEL;
-        list.filter((p) => p.id !== 'auto').forEach(async (p) => {
+        list.filter((p) => p.id !== 'auto').forEach(async (p, index) => {
+            if (index) await new Promise(resolve => setTimeout(resolve, index * 100));
             const c = providerChecks[p.id];
             if (c && (c.checking || (c.channel === channel && Date.now() - c.at < PROVIDER_CHECK_TTL))) return;
             providerChecks[p.id] = { checking: true };
@@ -6600,15 +7424,27 @@ function createMediaSequencer(log) {
         onProviderChange: saveProxyProvider,
         onProviderCheck: () => checkProviders(PROXY_PROVIDERS),
         onPanelShown: checkCurrentProvider,
+        getDiagnosticId: () => diagnostics.getId?.(),
         getProviderState: providerState
     };
+
+    function publishProxyCheck() {
+        let check = proxyStatus.check;
+        if (proxyStatus.status === 'disabled') {
+            check = { ...check, attempt: check?.attempt || createDiagnosticId(), observe: true, status: 'disabled', at: Date.now() };
+        }
+        if (check?.observe && check.status !== 'checking') {
+            window.dispatchEvent(new CustomEvent('rte-proxy-check', { detail: JSON.stringify(check) }));
+        }
+    }
 
     // Get proxy status from background script (extensions)
     async function fetchProxyStatus() {
         if (!isExtension || !api) {
             // For userscript, check localStorage
             if (!extensionEnabled) {
-                proxyStatus = { status: 'disabled' };
+                proxyStatus = { status: 'disabled', check: globalThis.__rteDiagnostics?.proxyCheck || null };
+                publishProxyCheck();
                 return;
             }
             
@@ -6619,7 +7455,9 @@ function createMediaSequencer(log) {
             if (proxyUrl === null) {
                 proxyStatus = { status: 'checking' };
             } else {
-                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null };
+                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null,
+                    check: globalThis.__rteDiagnostics?.proxyCheck || null };
+                publishProxyCheck();
             }
             return;
         }
@@ -6628,6 +7466,7 @@ function createMediaSequencer(log) {
             const response = await api.runtime.sendMessage({ type: 'getProxyStatus' });
             if (response) {
                 proxyStatus = { status: response.status || 'unknown', ...response };
+                publishProxyCheck();
             }
         } catch (e) {
             // Extension context may not be available

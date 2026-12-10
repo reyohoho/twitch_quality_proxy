@@ -4,6 +4,7 @@
 
 // @build-include core/constants.js
 // @build-include core/ui-panel.js
+// @build-diagnostics-content
 
 (function() {
     'use strict';
@@ -49,6 +50,17 @@
     let proxyProviderId = 'auto';
     const providerChecks = {};
     const PROVIDER_CHECK_TTL = 5 * 60 * 1000;
+    let diagnostics;
+    try { diagnostics = startContentDiagnostics({
+        api, userscript: isUserscript, version: VERSION,
+        getContext: () => ({ path: location.pathname,
+            settings: { extensionEnabled, vaftEnabled, stableLiveEnabled, ircProxyEnabled, ircProxyAvailable, hideAudioOnlyEnabled, proxyProviderId },
+            appliedFlags: { extensionEnabled: isExtensionEnabledSync(), vaftEnabled: isVaftEnabledSync(), stableLiveEnabled: isStableLiveEnabledSync() },
+            proxyStatus, providerChecks })
+    }); } catch (error) {
+        console.warn('[ReYohoho] Diagnostics unavailable:', error.name);
+        diagnostics = { async flush() {} };
+    }
 
     // Check extension enabled synchronously from localStorage
     function isExtensionEnabledSync() {
@@ -224,6 +236,7 @@
             // Last known availability (refreshed by checkIrcProxyAvailability)
             ircProxyAvailable = isIrcProxyAvailableSync();
             if (stableLiveNeedsReload) {
+                await diagnostics.flush('settings');
                 location.reload();
                 return;
             }
@@ -248,6 +261,7 @@
             }
             
             // Reload to apply changes
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving extension state:', e);
@@ -264,6 +278,7 @@
             console.log(`[ReYohoho] VAFT ${enabled ? 'enabled' : 'disabled'}`);
             
             // Reload to apply changes (VAFT needs to be injected before page loads)
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving VAFT state:', e);
@@ -275,6 +290,7 @@
             await storageAdapter.set({ stableLiveEnabled: enabled });
             saveStableLiveToLocalStorage(enabled);
             stableLiveEnabled = enabled;
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving stable live mode:', e);
@@ -314,6 +330,7 @@
             await storageAdapter.set({ hideAudioOnlyEnabled: enabled });
             saveHideAudioOnlyToLocalStorage(enabled);
             console.log(`[ReYohoho] Hide audio_only ${enabled ? 'enabled' : 'disabled'}`);
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving hideAudioOnly state:', e);
@@ -335,6 +352,7 @@
                 localStorage.setItem('reyohoho_live_url', provider.live || '');
             }
             console.log(`[ReYohoho] Playlist server: ${provider.id}`);
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving playlist server:', e);
@@ -371,7 +389,8 @@
     // skipping fresh or running checks; repaints as each answers.
     function checkProviders(list) {
         const channel = currentChannel() || PROVIDER_CHECK_CHANNEL;
-        list.filter((p) => p.id !== 'auto').forEach(async (p) => {
+        list.filter((p) => p.id !== 'auto').forEach(async (p, index) => {
+            if (index) await new Promise(resolve => setTimeout(resolve, index * 100));
             const c = providerChecks[p.id];
             if (c && (c.checking || (c.channel === channel && Date.now() - c.at < PROVIDER_CHECK_TTL))) return;
             providerChecks[p.id] = { checking: true };
@@ -465,15 +484,27 @@
         onProviderChange: saveProxyProvider,
         onProviderCheck: () => checkProviders(PROXY_PROVIDERS),
         onPanelShown: checkCurrentProvider,
+        getDiagnosticId: () => diagnostics.getId?.(),
         getProviderState: providerState
     };
+
+    function publishProxyCheck() {
+        let check = proxyStatus.check;
+        if (proxyStatus.status === 'disabled') {
+            check = { ...check, attempt: check?.attempt || createDiagnosticId(), observe: true, status: 'disabled', at: Date.now() };
+        }
+        if (check?.observe && check.status !== 'checking') {
+            window.dispatchEvent(new CustomEvent('rte-proxy-check', { detail: JSON.stringify(check) }));
+        }
+    }
 
     // Get proxy status from background script (extensions)
     async function fetchProxyStatus() {
         if (!isExtension || !api) {
             // For userscript, check localStorage
             if (!extensionEnabled) {
-                proxyStatus = { status: 'disabled' };
+                proxyStatus = { status: 'disabled', check: globalThis.__rteDiagnostics?.proxyCheck || null };
+                publishProxyCheck();
                 return;
             }
             
@@ -484,7 +515,9 @@
             if (proxyUrl === null) {
                 proxyStatus = { status: 'checking' };
             } else {
-                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null };
+                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null,
+                    check: globalThis.__rteDiagnostics?.proxyCheck || null };
+                publishProxyCheck();
             }
             return;
         }
@@ -493,6 +526,7 @@
             const response = await api.runtime.sendMessage({ type: 'getProxyStatus' });
             if (response) {
                 proxyStatus = { status: response.status || 'unknown', ...response };
+                publishProxyCheck();
             }
         } catch (e) {
             // Extension context may not be available

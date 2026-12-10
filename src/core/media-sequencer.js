@@ -203,15 +203,18 @@ function createMediaSequencer(log) {
         }
 
         const first = kept[0].seq;
+        // Another quality may still serve older mapped segments and their boundaries.
+        const oldest = Math.min(first, ...outSeq.values());
         for (const d of [...discontinuities]) {
-            if (d < first) {
+            if (d < oldest) {
                 discontinuities.delete(d);
                 discontinuityBase++;
             }
         }
+        const playlistDiscontinuityBase = discontinuityBase + [...discontinuities].filter(d => d < first).length;
 
         const out = [...header, '#EXT-X-MEDIA-SEQUENCE:' + first];
-        if (discontinuityBase > 0) out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + discontinuityBase);
+        if (playlistDiscontinuityBase > 0) out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + playlistDiscontinuityBase);
         let lastMap = null;
         for (const s of kept) {
             if (discontinuities.has(s.seq)) out.push('#EXT-X-DISCONTINUITY');

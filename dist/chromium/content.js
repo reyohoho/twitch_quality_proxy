@@ -6,7 +6,7 @@
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.4';
+const VERSION = '2.8.10';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
@@ -34,6 +34,8 @@ const PROXY_PROVIDERS = [
     // TTV LOL API: the query is percent-encoded into the path, a plain one gets HTTP 500.
     { id: 'perfprod-as', label: 'PerfProd AS', live: 'https://lb-as.cdn-perfprod.com/playlist/{channel}.m3u8%3Fplatform%3Dweb%26allow_source%3Dtrue%26allow_audio_only%3Dtrue%26fast_bread%3Dtrue' }
 ];
+const DIAGNOSTICS_ENDPOINTS = Array.from({ length: 7 }, (_, i) => `https://rtp-anal${i + 1}.rte.net.ru/api/diagnostics/reports`);
+
 const PROVIDER_CHECK_CHANNEL = 'lofigirl'; // live 24/7, so a probe always has a playlist to return
 const PROVIDER_CHECK_TIMEOUT = 8000;
 
@@ -42,8 +44,9 @@ function getProxyProvider(id) {
 }
 
 // ReYohoho servers to try, the picked one first.
-function proxyServersFor(provider) {
-    return provider && provider.base ? [provider.base, ...PROXY_SERVERS.filter((s) => s !== provider.base)] : PROXY_SERVERS;
+function proxyServersFor(provider, lastAvailableProxy) {
+    const preferred = provider?.base || (provider?.id === 'auto' && PROXY_SERVERS.includes(lastAvailableProxy) ? lastAvailableProxy : null);
+    return preferred ? [preferred, ...PROXY_SERVERS.filter(s => s !== preferred)] : PROXY_SERVERS;
 }
 
 // Best variant of a master playlist as Twitch names it ("1440p60", "1080p"), or null.
@@ -64,13 +67,16 @@ function maxQualityOf(master) {
 // even when the origin is dead). The user's token goes to ReYohoho servers
 // only (in a header, out of URLs and logs), as playback sends it there.
 // Resolves { ok, ms, country, quality } or { ok: false, code }.
-async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '') {
+async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '', signal) {
     const url = provider.live
         ? provider.live.replace('{channel}', channel)
         : provider.base + 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true';
     const headers = authToken && provider.base ? { 'X-Auth-Token': authToken } : {};
     const started = Date.now();
     const ctrl = new AbortController();
+    const cancel = () => ctrl.abort(signal.reason);
+    if (signal?.aborted) return { ok: false, code: 'cancelled' };
+    signal?.addEventListener('abort', cancel, { once: true });
     const tid = setTimeout(() => ctrl.abort(), PROVIDER_CHECK_TIMEOUT);
     // Firefox MV2 content scripts get a NetworkError for hosts outside the manifest
     // permissions (even with CORS *); content.fetch sends it as the page, like Chrome.
@@ -84,9 +90,10 @@ async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, au
         const m = text.match(/USER-COUNTRY(?:",VALUE=|=)"([A-Z]{2})"/);
         return { ok: true, ms: Date.now() - started, country: m ? m[1] : null, quality: maxQualityOf(text) };
     } catch (e) {
-        return { ok: false, code: 0 };
+        return { ok: false, code: signal?.aborted ? 'cancelled' : 0 };
     } finally {
         clearTimeout(tid);
+        signal?.removeEventListener('abort', cancel);
     }
 }
 
@@ -402,6 +409,39 @@ function setPanelCompact(panel, compact) {
     button.title = label;
 }
 
+async function setupDiagnosticId(panel, getId) {
+    const field = panel.querySelector('.reyohoho-diag-id');
+    const button = panel.querySelector('.reyohoho-diag-copy');
+    const status = panel.querySelector('.reyohoho-diag-status');
+    button.disabled = true;
+    let timer, lastMessage = '';
+    const copy = async () => {
+        let message;
+        try {
+            await navigator.clipboard.writeText(field.value);
+            message = 'Diag ID скопирован';
+        } catch (_) {
+            field.focus(); field.select();
+            message = 'Не удалось скопировать. ID выделен — скопируйте вручную';
+        }
+        clearTimeout(timer);
+        status.textContent = message === lastMessage ? message + ' ' : message;
+        lastMessage = status.textContent;
+        timer = setTimeout(() => { status.textContent = ''; }, 5000);
+    };
+    field.id = 'reyohoho-diag-' + createDiagnosticId();
+    button.setAttribute('command', '--copy');
+    button.setAttribute('commandfor', field.id);
+    if ('CommandEvent' in window) field.addEventListener('command', copy);
+    else button.addEventListener('click', copy);
+    try {
+        const id = await getId?.();
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) throw Error('Unavailable ID');
+        field.value = id;
+        button.disabled = false;
+    } catch (_) { field.value = 'Недоступен'; }
+}
+
 function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle, onStableLiveToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
@@ -506,6 +546,14 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         </label>
       </div>
     </div>
+    <div class="reyohoho-diag">
+      <label class="reyohoho-row-text">Diag ID
+        <input class="reyohoho-diag-id" type="text" readonly spellcheck="false" value="Получение…" aria-label="Diag ID для поиска диагностических отчётов">
+      </label>
+      <button type="button" class="reyohoho-diag-copy" disabled>Копировать Diag ID</button>
+      <span class="reyohoho-row-desc">При обращении в поддержку пришлите этот ID и время проблемы</span>
+      <span class="reyohoho-diag-status reyohoho-row-desc" role="status"></span>
+    </div>
     <div class="reyohoho-links">
       <a href="https://t.me/reyohoho_twitch_ext" target="_blank" rel="noopener noreferrer" class="reyohoho-tg-link">
         <svg class="reyohoho-tg-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>
@@ -518,6 +566,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
     </div>
   `;
 
+    setupDiagnosticId(panel, callbacks.getDiagnosticId);
     setPanelCompact(panel, callbacks.panelCompact === true);
     panel.querySelector('.reyohoho-panel-toggle').addEventListener('click', () => {
         const compact = !panel.classList.contains('reyohoho-compact');
@@ -768,6 +817,254 @@ function startObserver(getState) {
 
 
 
+function createDiagnosticId() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Self-contained so the same recorder can run inside the existing player Workers.
+function createDiagnosticRecorder(source, emit) {
+    const events = [];
+    let dropped = 0;
+    function clean(value, depth = 0) {
+        if (value == null) return null;
+        if (typeof value === 'boolean') return value;
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value === 'string') return value
+            .replace(/https?:\/\/[^\s"'<>]+/gi, url => url.replace(/\/\/[^/@\s]+:[^/@\s]+@/, '//').split(/[?#]/)[0])
+            .replace(/\b(?:Bearer|OAuth)\s+[^\s,;"']+/gi, '[credential]')
+            .replace(/((?:["']?(?:access[_-]?token|auth(?:orization)?|auth-token|token|sig(?:nature)?|password|cookie|client[_-]?integrity|device[_-]?id)["']?)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+            .replace(/\b[A-Za-z0-9_+/=-]{48,}\b/g, '[opaque]')
+            .slice(0, 1200);
+        if (depth >= 4) return '[depth]';
+        if (value instanceof Error || (value && typeof value.stack === 'string')) {
+            return { name: clean(value.name), message: clean(value.message), stack: clean(value.stack) };
+        }
+        if (Array.isArray(value)) return value.slice(0, 24).map(v => clean(v, depth + 1));
+        if (typeof value !== 'object') return String(value).slice(0, 80);
+        const result = {};
+        for (const key of Object.keys(value).slice(0, 32)) {
+            if (/token|auth|cookie|password|secret|signature|^sig$|integrity|device.?id|^headers$|^body$|^value$|^__proto__$|^constructor$|^prototype$/i.test(key)) continue;
+            try { result[key.slice(0, 80)] = clean(value[key], depth + 1); } catch (_) {}
+        }
+        return result;
+    }
+    function record(type, data, at = Date.now()) {
+        try {
+            let safe = clean(data);
+            if (JSON.stringify(safe).length > 5000) safe = { truncated: true, summary: JSON.stringify(safe).slice(0, 1200) };
+            const event = { at, source: source.slice(0, 40), type: String(type).slice(0, 60), data: safe };
+            if (emit) emit(event);
+            else {
+                events.push(event);
+                if (events.length > 128) { events.shift(); dropped++; }
+            }
+        } catch (_) {}
+    }
+    function captureConsole() {
+        for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+            const original = console[level];
+            if (typeof original !== 'function') continue;
+            console[level] = function (...args) {
+                try {
+                    if (typeof args[0] === 'string' && /\[(?:ReYohoho|AD DEBUG)/i.test(args[0])) record('console.' + level, args);
+                } catch (_) {}
+                return Reflect.apply(original, this, args);
+            };
+        }
+    }
+    return { record, clean, captureConsole, events, get dropped() { return dropped; } };
+}
+
+// One bounded snapshot correlates route selection with the page's playback observation.
+function recordDiagnosticProxyCheck(recorder, attempt, result) {
+    try {
+        if (!recorder) return null;
+        const state = { attempt: attempt?.attempt || createDiagnosticId(), startedAt: attempt?.startedAt ?? Date.now(),
+            ...result, at: Date.now() };
+        recorder.proxyCheck = state;
+        recorder.record('proxy.selection', state);
+        return state;
+    } catch (_) { return null; }
+}
+
+function diagnosticNetworkUrl(raw) {
+    try {
+        const url = new URL(raw);
+        if (!/^https?:$/.test(url.protocol) || url.pathname === '/api/diagnostics/reports') return null;
+        if (!(url.hostname === 'twitch.tv' || url.hostname.endsWith('.twitch.tv')
+            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru')
+            || url.hostname.endsWith('.luminous.dev') || url.hostname.endsWith('.cdn-perfprod.com'))) return null;
+        // Paths are useful for playlist/segment correlation; query strings can contain account credentials.
+        return { host: url.hostname, path: url.pathname.slice(0, 400), kind: /usher\.ttvnw/.test(url.href) ? 'master'
+            : /\.m3u8$|\/playlist\//.test(url.pathname) ? 'playlist'
+            : /\.(?:ts|m4s|mp4|aac)$/.test(url.pathname) ? 'segment' : 'other' };
+    } catch (_) { return null; }
+}
+
+function createDiagnosticsDelivery(storage, request, endpoints, clock = Date.now) {
+    const PREFIX = 'rteDiagnosticReport:';
+    const ID_KEY = 'rteDiagnosticInstallation';
+    const TTL = 24 * 60 * 60 * 1000;
+    let active = false, serial = Promise.resolve();
+    function exclusive(fn) {
+        const task = serial.then(fn, fn);
+        serial = task.catch(() => {});
+        return task;
+    }
+    async function pending() {
+        const all = await storage.get(null);
+        const items = [];
+        for (const [key, item] of Object.entries(all)) {
+            if (!key.startsWith(PREFIX)) continue;
+            if (!item?.report || clock() - item.report.createdAt > TTL) await storage.remove(key);
+            else items.push({ key, ...item });
+        }
+        return items.sort((a, b) => a.report.createdAt - b.report.createdAt);
+    }
+    async function installationId() {
+        const settings = await storage.get([ID_KEY]);
+        const id = settings[ID_KEY] || createDiagnosticId();
+        if (!settings[ID_KEY]) await storage.set({ [ID_KEY]: id });
+        return id;
+    }
+    async function enqueue(input) {
+        return exclusive(async () => {
+            const report = { ...input, installationId: await installationId() };
+            const bytes = new TextEncoder().encode(JSON.stringify(report)).length;
+            if (bytes > 64 * 1024 || !/^[\da-f-]{36}$/i.test(report.id)) throw new Error('Invalid diagnostic report');
+            const items = await pending();
+            while (items.length >= 32) await storage.remove(items.shift().key);
+            await storage.set({ [PREFIX + report.id]: { report, attempts: 0, nextAt: 0 } });
+            return true;
+        });
+    }
+    async function drain() {
+        if (active) return;
+        active = true;
+        try {
+            // One bounded batch per wake-up keeps service-worker work below its lifetime limits.
+            const items = (await pending()).filter(i => i.nextAt <= clock()).slice(0, 2);
+            for (const item of items) {
+                let accepted = false;
+                const offset = parseInt(item.report.installationId.slice(0, 4), 16) % endpoints.length;
+                for (let i = 0; i < endpoints.length; i++) {
+                    const controller = new AbortController();
+                    const timeout = setTimeout(() => controller.abort(), 4000);
+                    try {
+                        const response = await request(endpoints[(offset + i) % endpoints.length], {
+                            method: 'POST', body: JSON.stringify(item.report),
+                            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+                            // Ordinary CORS, not privileged cross-origin access requiring new host permissions.
+                            mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal
+                        });
+                        if (!response.ok) continue;
+                        const ack = await response.json();
+                        if (ack.accepted === true && ack.id === item.report.id) { accepted = true; break; }
+                    } catch (_) { /* The next first-party server may be reachable. */ }
+                    finally { clearTimeout(timeout); }
+                }
+                await exclusive(async () => {
+                    if (accepted) await storage.remove(item.key);
+                    else {
+                        const current = await storage.get([item.key]);
+                        if (!current[item.key]) return;
+                        const attempts = Math.min(item.attempts + 1, 12);
+                        const nextAt = clock() + Math.min(3600000, 30000 * 2 ** attempts) + Math.floor(Math.random() * 10000);
+                        await storage.set({ [item.key]: { report: item.report, attempts, nextAt } });
+                    }
+                });
+            }
+        } finally { active = false; }
+    }
+    return { enqueue, drain, getInstallationId: () => exclusive(installationId) };
+}
+
+
+
+function startContentDiagnostics({ api, userscript, version, getContext }) {
+    const recorder = createDiagnosticRecorder('content');
+    const sessionId = createDiagnosticId();
+    let environment = { userAgent: navigator.userAgent, platform: navigator.platform }, video = null, lastReport = 0, flushing = false, errorTimer;
+    if (!userscript) recorder.captureConsole();
+    const pageStorage = {
+        async get(keys) {
+            const result = {};
+            const names = keys || Object.keys(localStorage).filter(k => k.startsWith('rteDiagnostic'));
+            for (const key of names) {
+                const value = localStorage.getItem(key);
+                if (value != null) { try { result[key] = JSON.parse(value); } catch (_) {} }
+            }
+            return result;
+        },
+        async set(data) { for (const [key, value] of Object.entries(data)) localStorage.setItem(key, JSON.stringify(value)); },
+        async remove(key) { localStorage.removeItem(key); }
+    };
+    const delivery = userscript ? createDiagnosticsDelivery(pageStorage, fetch.bind(globalThis), DIAGNOSTICS_ENDPOINTS) : null;
+    async function flush(reason = 'periodic') {
+        if (flushing) return;
+        flushing = true;
+        const events = recorder.events.splice(0);
+        try {
+            const detailed = reason === 'error' || reason === 'settings' || reason === 'recovery';
+            const selected = detailed ? events.slice() : events.filter(event => event.at >= lastReport
+                && /summary|error|rejection|freeze|startup-stall|recovery|recovered|overlay|opaque|^proxy\.|^video\.start$/.test(event.type)).slice(-32);
+            const report = { schema: 1, id: createDiagnosticId(), installationId: sessionId, sessionId,
+                createdAt: Date.now(), version, platform: userscript ? 'userscript' : api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chromium',
+                reason, context: recorder.clean({ ...getContext(), environment, video, droppedEvents: recorder.dropped }), events: selected };
+            while (new TextEncoder().encode(JSON.stringify(report)).length > 48000 && report.events.length) report.events.shift();
+            const accepted = userscript ? await delivery.enqueue(report)
+                : (await api.runtime.sendMessage({ type: 'diagnosticReport', report }))?.accepted;
+            if (!accepted) throw new Error('Diagnostic report was not queued');
+            recorder.events.unshift(...events.slice(-64));
+            recorder.events.splice(0, Math.max(0, recorder.events.length - 128));
+            lastReport = report.createdAt;
+            if (delivery) delivery.drain().catch(() => {});
+        } catch (_) {
+            recorder.events.unshift(...events);
+            recorder.events.splice(0, Math.max(0, recorder.events.length - 128));
+        } finally { flushing = false; }
+    }
+    window.addEventListener('rte-diagnostic', event => {
+        try {
+            if (typeof event.detail !== 'string' || event.detail.length > 12000) return;
+            const entry = JSON.parse(event.detail);
+            if (!entry || typeof entry.type !== 'string' || !['main', 'worker'].includes(entry.source)) return;
+            if (entry.type === 'environment') environment = recorder.clean(entry.data);
+            if (entry.type === 'bootstrap') environment.pageBootstrap = recorder.clean(entry.data);
+            if (entry.type === 'video.sample') video = recorder.clean(entry.data);
+            recorder.record(entry.type, { origin: entry.source, detail: entry.data }, Date.now());
+            const recoveryEvent = entry.type === 'video.recovered' || /^(?:recovery|proxy)\./.test(entry.type);
+            if ((recoveryEvent || /error|rejection|freeze|startup-stall|overlay/.test(entry.type)) && !errorTimer) {
+                const delay = Math.max(1000, 15001 - (Date.now() - lastReport));
+                errorTimer = setTimeout(() => { errorTimer = null; flush(recoveryEvent ? 'recovery' : 'error'); }, delay);
+            }
+        } catch (_) {}
+    });
+    // Let the content script finish initialization before reading its context.
+    queueMicrotask(() => {
+        window.dispatchEvent(new CustomEvent('rte-diagnostics-ready'));
+        flush('startup');
+    });
+    setInterval(() => flush(), 5 * 60000);
+    if (delivery) {
+        setInterval(() => delivery.drain().catch(() => {}), 60000);
+        window.addEventListener('online', () => delivery.drain().catch(() => {}));
+    }
+    // Queue an acknowledged report before navigation; don't depend solely on unload delivery.
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flush('hidden'); });
+    window.addEventListener('pagehide', () => flush('pagehide'));
+    return { flush, recorder, async getId() {
+        if (delivery) return delivery.getInstallationId();
+        const response = await api.runtime.sendMessage({ type: 'getDiagnosticId' });
+        return response?.installationId;
+    } };
+}
+
 
 (function() {
     'use strict';
@@ -813,6 +1110,17 @@ function startObserver(getState) {
     let proxyProviderId = 'auto';
     const providerChecks = {};
     const PROVIDER_CHECK_TTL = 5 * 60 * 1000;
+    let diagnostics;
+    try { diagnostics = startContentDiagnostics({
+        api, userscript: isUserscript, version: VERSION,
+        getContext: () => ({ path: location.pathname,
+            settings: { extensionEnabled, vaftEnabled, stableLiveEnabled, ircProxyEnabled, ircProxyAvailable, hideAudioOnlyEnabled, proxyProviderId },
+            appliedFlags: { extensionEnabled: isExtensionEnabledSync(), vaftEnabled: isVaftEnabledSync(), stableLiveEnabled: isStableLiveEnabledSync() },
+            proxyStatus, providerChecks })
+    }); } catch (error) {
+        console.warn('[ReYohoho] Diagnostics unavailable:', error.name);
+        diagnostics = { async flush() {} };
+    }
 
     // Check extension enabled synchronously from localStorage
     function isExtensionEnabledSync() {
@@ -988,6 +1296,7 @@ function startObserver(getState) {
             // Last known availability (refreshed by checkIrcProxyAvailability)
             ircProxyAvailable = isIrcProxyAvailableSync();
             if (stableLiveNeedsReload) {
+                await diagnostics.flush('settings');
                 location.reload();
                 return;
             }
@@ -1012,6 +1321,7 @@ function startObserver(getState) {
             }
             
             // Reload to apply changes
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving extension state:', e);
@@ -1028,6 +1338,7 @@ function startObserver(getState) {
             console.log(`[ReYohoho] VAFT ${enabled ? 'enabled' : 'disabled'}`);
             
             // Reload to apply changes (VAFT needs to be injected before page loads)
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving VAFT state:', e);
@@ -1039,6 +1350,7 @@ function startObserver(getState) {
             await storageAdapter.set({ stableLiveEnabled: enabled });
             saveStableLiveToLocalStorage(enabled);
             stableLiveEnabled = enabled;
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving stable live mode:', e);
@@ -1078,6 +1390,7 @@ function startObserver(getState) {
             await storageAdapter.set({ hideAudioOnlyEnabled: enabled });
             saveHideAudioOnlyToLocalStorage(enabled);
             console.log(`[ReYohoho] Hide audio_only ${enabled ? 'enabled' : 'disabled'}`);
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving hideAudioOnly state:', e);
@@ -1099,6 +1412,7 @@ function startObserver(getState) {
                 localStorage.setItem('reyohoho_live_url', provider.live || '');
             }
             console.log(`[ReYohoho] Playlist server: ${provider.id}`);
+            await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
             console.error('[ReYohoho] Error saving playlist server:', e);
@@ -1135,7 +1449,8 @@ function startObserver(getState) {
     // skipping fresh or running checks; repaints as each answers.
     function checkProviders(list) {
         const channel = currentChannel() || PROVIDER_CHECK_CHANNEL;
-        list.filter((p) => p.id !== 'auto').forEach(async (p) => {
+        list.filter((p) => p.id !== 'auto').forEach(async (p, index) => {
+            if (index) await new Promise(resolve => setTimeout(resolve, index * 100));
             const c = providerChecks[p.id];
             if (c && (c.checking || (c.channel === channel && Date.now() - c.at < PROVIDER_CHECK_TTL))) return;
             providerChecks[p.id] = { checking: true };
@@ -1229,15 +1544,27 @@ function startObserver(getState) {
         onProviderChange: saveProxyProvider,
         onProviderCheck: () => checkProviders(PROXY_PROVIDERS),
         onPanelShown: checkCurrentProvider,
+        getDiagnosticId: () => diagnostics.getId?.(),
         getProviderState: providerState
     };
+
+    function publishProxyCheck() {
+        let check = proxyStatus.check;
+        if (proxyStatus.status === 'disabled') {
+            check = { ...check, attempt: check?.attempt || createDiagnosticId(), observe: true, status: 'disabled', at: Date.now() };
+        }
+        if (check?.observe && check.status !== 'checking') {
+            window.dispatchEvent(new CustomEvent('rte-proxy-check', { detail: JSON.stringify(check) }));
+        }
+    }
 
     // Get proxy status from background script (extensions)
     async function fetchProxyStatus() {
         if (!isExtension || !api) {
             // For userscript, check localStorage
             if (!extensionEnabled) {
-                proxyStatus = { status: 'disabled' };
+                proxyStatus = { status: 'disabled', check: globalThis.__rteDiagnostics?.proxyCheck || null };
+                publishProxyCheck();
                 return;
             }
             
@@ -1248,7 +1575,9 @@ function startObserver(getState) {
             if (proxyUrl === null) {
                 proxyStatus = { status: 'checking' };
             } else {
-                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null };
+                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null,
+                    check: globalThis.__rteDiagnostics?.proxyCheck || null };
+                publishProxyCheck();
             }
             return;
         }
@@ -1257,6 +1586,7 @@ function startObserver(getState) {
             const response = await api.runtime.sendMessage({ type: 'getProxyStatus' });
             if (response) {
                 proxyStatus = { status: response.status || 'unknown', ...response };
+                publishProxyCheck();
             }
         } catch (e) {
             // Extension context may not be available

@@ -5,8 +5,10 @@
 const api = typeof browser !== 'undefined' ? browser : chrome;
 
 // @build-include ../core/constants.js
+// @build-diagnostics-background
 
 let currentProxyUrl = null;
+let lastAvailableProxy = null;
 let proxyCheckInProgress = false;
 let lastCheckTime = 0;
 let proxyListener = null;
@@ -67,7 +69,7 @@ function isRussiaOnlyUsherUrlFromSet(url) {
 // Load extension enabled state
 async function loadExtensionState() {
     try {
-        const result = await api.storage.local.get(['extensionEnabled', 'hideAudioOnlyEnabled', 'proxyProvider']);
+        const result = await api.storage.local.get(['extensionEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'lastAvailableProxy']);
         if (typeof result.extensionEnabled === 'boolean') {
             extensionEnabled = result.extensionEnabled;
         }
@@ -75,6 +77,7 @@ async function loadExtensionState() {
             hideAudioOnlyEnabled = result.hideAudioOnlyEnabled;
         }
         proxyProvider = getProxyProvider(result.proxyProvider);
+        lastAvailableProxy = PROXY_SERVERS.includes(result.lastAvailableProxy) ? result.lastAvailableProxy : null;
         console.log(`[ReYohoho] Extension enabled: ${extensionEnabled}, hideAudioOnly: ${hideAudioOnlyEnabled}, provider: ${proxyProvider.id}`);
     } catch (e) {
         console.error('[ReYohoho] Error loading extension state:', e);
@@ -131,7 +134,18 @@ function createProxyListener(authToken = "") {
     };
 }
 
+let proxyRulesUpdate = Promise.resolve();
 async function updateProxyRules(enable) {
+    const previous = proxyRulesUpdate;
+    let release;
+    proxyRulesUpdate = new Promise(resolve => { release = resolve; });
+    await previous;
+    try {
+        return await replaceProxyRules(enable);
+    } finally { release(); }
+}
+
+async function replaceProxyRules(enable) {
     console.log("[ReYohoho] Updating proxy rules, enable:", enable);
     try {
         if (proxyListener) {
@@ -140,14 +154,11 @@ async function updateProxyRules(enable) {
             console.log("[ReYohoho] Proxy listener removed");
         }
 
-        if (enable) {
+        if (enable && extensionEnabled) {
             let authToken = "";
 
             try {
-                const cookie = await api.cookies.get({
-                    url: "https://twitch.tv",
-                    name: "auth-token"
-                });
+                const cookie = await getTwitchAuthCookie(api.cookies, api.permissions);
                 if (cookie && cookie.value) {
                     authToken = "&auth=" + cookie.value;
                     console.log("[ReYohoho] Auth token retrieved");
@@ -164,22 +175,26 @@ async function updateProxyRules(enable) {
                 },
                 ["blocking"]
             );
+            proxyStatus = extensionEnabled ? 'active' : 'disabled';
             console.log("[ReYohoho] Proxy listener enabled");
         }
+        return true;
     } catch (error) {
+        proxyStatus = 'error';
+        lastCheckTime = 0;
         console.error("[ReYohoho] Error updating proxy rules:", error);
+        return false;
     }
 }
 
 async function checkAndUpdateProxy() {
-    if (proxyCheckInProgress) return;
-
-    // Check if extension is disabled
+    // Disabling must clear the route even while an earlier probe is still running.
     if (!extensionEnabled) {
         proxyStatus = 'disabled';
         await updateProxyRules(false);
         return;
     }
+    if (proxyCheckInProgress) return;
 
     const now = Date.now();
     if (now - lastCheckTime < CHECK_INTERVAL) {
@@ -189,9 +204,12 @@ async function checkAndUpdateProxy() {
     proxyCheckInProgress = true;
     lastCheckTime = now;
     proxyStatus = 'checking';
+    const previousRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
+    const attempt = recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, null, { status: 'checking' });
+    let probeResult = { failed: 0 };
 
     try {
-        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider));
+        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; });
         currentProxyUrl = availableProxy;
         liveProvider = await findLiveProvider(proxyProvider, availableProxy);
 
@@ -200,23 +218,34 @@ async function checkAndUpdateProxy() {
             await updateProxyRules(false);
         } else {
             await updateProxyRules(true);
-            proxyStatus = 'active';
         }
     } catch (error) {
         proxyStatus = 'error';
         console.error('[ReYohoho] Error in checkAndUpdateProxy:', error);
     } finally {
+        if (extensionEnabled && proxyProvider.id === 'auto' && proxyStatus === 'active' && currentProxyUrl && currentProxyUrl !== lastAvailableProxy) {
+            lastAvailableProxy = currentProxyUrl;
+            try { await api.storage.local.set({ lastAvailableProxy }); }
+            catch (_) { console.warn('[ReYohoho] Could not remember the available proxy'); }
+        }
+        const nextRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
+        const changed = !!previousRoute && previousRoute !== nextRoute;
+        recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: extensionEnabled ? proxyStatus : 'disabled',
+            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed,
+            changed, observe: extensionEnabled && (changed || probeResult.failed > 0) });
         proxyCheckInProgress = false;
     }
 }
 
 // Message listener
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message.type === 'diagnosticReport') return false;
     if (message.type === 'getProxyStatus') {
         sendResponse({
             proxyUrl: currentProxyUrl,
             status: extensionEnabled ? proxyStatus : 'disabled',
             lastInterceptTime: lastInterceptTime,
+            check: globalThis.__rteDiagnostics?.proxyCheck || null,
             interceptCount: interceptCount,
             extensionEnabled: extensionEnabled,
             provider: proxyProvider.id,

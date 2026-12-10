@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "ReYohoho Twitch Proxy 1080p/1440p (Russia)",
-  "version": "2.8.4",
+  "version": "2.8.10",
   "description": "Прокси для Twitch с поддержкой 1080p/1440p",
   "permissions": [
     "webRequest",
@@ -11,7 +11,8 @@
     "storage",
     "https://usher.ttvnw.net/*",
     "https://*.twitch.tv/*",
-    "https://ext.rte.net.ru/*"
+    "https://ext.rte.net.ru/*",
+    "alarms"
   ],
   "background": {
     "scripts": [

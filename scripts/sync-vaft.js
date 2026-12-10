@@ -100,7 +100,68 @@ function applyPlayerRecoveryPatches(code) {
     return code;
 }
 
+function applyWorkerCoexistencePatches(code) {
+    code = replaceOnce(code,
+        "                    isTwitchWorker = new URL(twitchBlobUrl).origin.endsWith('.twitch.tv');",
+        "                    const parsed = new URL(twitchBlobUrl);\n                    isTwitchWorker = parsed.protocol === 'blob:' && /^https:\\/\\/(?:[^/]+\\.)?twitch\\.tv$/.test(parsed.origin) && options?.type !== 'module';",
+        'classic Twitch blob workers only');
+    code = replaceOnce(code,
+        "const alreadyHooked = prefetchedWorkerJs.includes('hookWorkerFetch');",
+        "const alreadyHooked = prefetchedWorkerJs.includes('/* reyohoho-vaft-worker-v1 */') || prefetchedWorkerJs.includes('hookWorkerFetch');",
+        'recognize own and preexisting VAFT workers');
+    code = replaceOnce(code, 'const newBlobStr = `\n',
+        'const newBlobStr = `\n                    /* reyohoho-vaft-worker-v1 */\n                    ;(() => {\n                    if (self.__rteVaftWorkerHook) return;\n                    const previousFetch = self.fetch;\n                    try {\n',
+        'isolate VAFT worker bindings');
+    code = replaceOnce(code, '                    ${getWasmWorkerJs.toString()}\n', '', 'no second source loader in worker');
+    code = replaceOnce(code, "                    const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll(\"'\", \"%27\")}');\n", '', 'use prefetched worker source');
+    code = replaceOnce(code,
+        "                    // Guard the eval — malformed workerString shouldn't silently break\n                    // Twitch's player logic without a diagnostic. Worker stays alive on\n                    // throw (vaft hooks installed above), but Twitch's logic wouldn't run.\n                    try { eval(workerString); } catch (e) { console.error('[AD DEBUG] Worker eval failed — Twitch player logic not loaded:', e); }",
+        "                    self.__rteVaftWorkerHook = true;\n                    } catch (error) {\n                        self.fetch = previousFetch;\n                        console.warn('[ReYohoho] VAFT worker bootstrap failed, using original fetch:', error);\n                    }\n                    })();\n                    // Keep the original script outside our lexical scope, including its directive prologue.\n                    (0, eval)(${JSON.stringify(prefetchedWorkerJs)});",
+        'run original worker outside hook scope even if bootstrap fails');
+    code = replaceOnce(code, '                twitchWorkers.length = 0;',
+        "                try {\n                    this.__rteWorkerHooks = { ...this.__rteWorkerHooks, vaft: alreadyHooked ? 'preexisting' : 'injected' };\n                    window.__rteDiagnostics?.record('worker.hook', { workerId: this.__rteWorkerId, mode: 'vaft', action: this.__rteWorkerHooks.vaft });\n                } catch (_) {}\n                twitchWorkers.length = 0;",
+        'attribute VAFT worker intervention');
+    return code;
+}
+
+function applyPlaybackSafetyPatches(code) {
+    code = replaceOnce(code,
+        '                    if (crashed) return;\n                    crashed = true;',
+        `                    if (crashed) return;
+                    crashed = true;
+                    const recovery = window.__reyohohoPlayerRecovery;
+                    if (recovery ? !recovery.canReload('worker')
+                        : playerBufferState.lastReloadAt && Date.now() - playerBufferState.lastReloadAt < 15000) return;`,
+        'share worker crash reload cooldown');
+    code = replaceOnce(code,
+        "        const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);",
+        "        const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);\n        const targetCodec = videoCodecFamily(resolutionInfo.Codecs);",
+        'track the active backup codec');
+    code = replaceOnce(code,
+        "                const attributes = parseAttributes(encodingsLines[i]);\n                const resolution = attributes['RESOLUTION'];",
+        "                const attributes = parseAttributes(encodingsLines[i]);\n                if (targetCodec !== 'unknown' && videoCodecFamily(attributes['CODECS']) !== targetCodec) continue;\n                const resolution = attributes['RESOLUTION'];",
+        'reject incompatible backup codecs');
+    code = replaceOnce(code, '        return closestResolutionUrl;',
+        '        return matchedResolutionUrl || closestResolutionUrl;', 'keep matching backup resolution');
+    code = replaceOnce(code,
+        '                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);',
+        '                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);\n                            if (!streamM3u8Url) continue;',
+        'skip backups with no compatible variant');
+    code = replaceOnce(code,
+        "        const lines = textStr.split(/\\r?\\n/);\n        const newAdUrl = 'https://twitch.tv';",
+        "        const lines = textStr.split(/\\r?\\n/);\n        // URI-only recovery cannot preserve an fMP4 fragment's initialization map.\n        const hasMap = lines.some(line => line.startsWith('#EXT-X-MAP:'));\n        if (hasMap) streamInfo.RecoverySegments = [];\n        const newAdUrl = 'https://twitch.tv';",
+        'do not cache mapped fragments without initialization context');
+    code = replaceOnce(code, '        if (liveSegments.length > 0) {',
+        '        if (liveSegments.length > 0 && !hasMap) {', 'cache only unmapped recovery fragments');
+    code = replaceOnce(code, '            if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {',
+        '            if (!hasMap && streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {',
+        'do not restore URI-only fragments under a new map');
+    return code;
+}
+
 function applyReyohohoPatches(code) {
+    code = applyWorkerCoexistencePatches(code);
+    code = applyPlaybackSafetyPatches(code);
     // Patch 1: add picture-by-picture (pbp) as an ad-break backup player type.
     // Placed AFTER the Source-tier backups so full-quality backups win first;
     // pbp is a 360p ad-free fallback tried before autoplay. VAFT's own backup

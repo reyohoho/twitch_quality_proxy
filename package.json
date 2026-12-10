@@ -1,6 +1,6 @@
 {
   "name": "reyohoho-twitch-proxy",
-  "version": "2.8.4",
+  "version": "2.8.10",
   "description": "Прокси для Twitch с поддержкой 1080p/1440p и блокировкой рекламы (VAFT)",
   "author": "ReYohoho",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "build:firefox": "node scripts/build.js firefox",
     "build:chromium": "node scripts/build.js chromium",
     "build:userscript": "node scripts/build.js userscript",
-    "test": "node scripts/vaft-selfcheck.js && node scripts/proxy-selfcheck.js && node scripts/live-stability-selfcheck.js && node scripts/live-worker-selfcheck.js && node scripts/player-recovery-selfcheck.js"
+    "test": "node scripts/diagnostics-selfcheck.js && node scripts/diagnostics-playback-selfcheck.js && node scripts/diagnostics-background-selfcheck.js && node scripts/diagnostics-permissions-selfcheck.js && node scripts/vaft-selfcheck.js && node scripts/vaft-worker-selfcheck.js && node scripts/proxy-selfcheck.js && node scripts/proxy-background-selfcheck.js && node scripts/live-stability-selfcheck.js && node scripts/live-worker-selfcheck.js && node scripts/worker-coexistence-selfcheck.js && node scripts/player-recovery-selfcheck.js"
   },
   "repository": {
     "type": "git",

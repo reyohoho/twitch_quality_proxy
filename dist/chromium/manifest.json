@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "ReYohoho Twitch Proxy 1080p/1440p (Russia)",
-  "version": "2.8.4",
+  "version": "2.8.10",
   "description": "Прокси для Twitch с поддержкой 1080p/1440p",
   "permissions": [
     "declarativeNetRequest",
     "webNavigation",
     "webRequest",
     "cookies",
-    "storage"
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "https://*.twitch.tv/*",
@@ -21,6 +22,18 @@
     "service_worker": "background.js"
   },
   "content_scripts": [
+    {
+      "matches": [
+        "https://www.twitch.tv/*",
+        "https://twitch.tv/*",
+        "https://dashboard.twitch.tv/*"
+      ],
+      "js": [
+        "diagnostics-page.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
     {
       "matches": [
         "https://www.twitch.tv/*",

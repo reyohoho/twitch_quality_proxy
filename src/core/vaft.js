@@ -323,7 +323,8 @@
             constructor(twitchBlobUrl, options) {
                 let isTwitchWorker = false;
                 try {
-                    isTwitchWorker = new URL(twitchBlobUrl).origin.endsWith('.twitch.tv');
+                    const parsed = new URL(twitchBlobUrl);
+                    isTwitchWorker = parsed.protocol === 'blob:' && /^https:\/\/(?:[^/]+\.)?twitch\.tv$/.test(parsed.origin) && options?.type !== 'module';
                 } catch {}
                 if (!isTwitchWorker) {
                     super(twitchBlobUrl, options);
@@ -341,8 +342,13 @@
                 // Blob already carries our hooks: re-injecting would install
                 // hookWorkerFetch twice and double-process every m3u8 response.
                 // Reuse it as-is, but still register below so its messages are heard.
-                const alreadyHooked = prefetchedWorkerJs.includes('hookWorkerFetch');
+                const alreadyHooked = prefetchedWorkerJs.includes('/* reyohoho-vaft-worker-v1 */') || prefetchedWorkerJs.includes('hookWorkerFetch');
                 const newBlobStr = `
+                    /* reyohoho-vaft-worker-v1 */
+                    ;(() => {
+                    if (self.__rteVaftWorkerHook) return;
+                    const previousFetch = self.fetch;
+                    try {
                     const pendingFetchRequests = new Map();
                     ${hasAdTags.toString()}
                     ${getMatchedAdSignifiers.toString()}
@@ -358,12 +364,10 @@
                     ${getAccessToken.toString()}
                     ${gqlRequest.toString()}
                     ${parseAttributes.toString()}
-                    ${getWasmWorkerJs.toString()}
                     ${getServerTimeFromM3u8.toString()}
                     ${replaceServerTimeInM3u8.toString()}
                     ${pruneStreamInfos.toString()}
                     ${createStreamInfo.toString()}
-                    const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
                     declareOptions(self);
                     if (!self.__tasPruneInterval) {
                         self.__tasPruneInterval = setInterval(pruneStreamInfos, 5 * 60 * 1000);
@@ -456,10 +460,14 @@
                         }
                     });
                     hookWorkerFetch();
-                    // Guard the eval — malformed workerString shouldn't silently break
-                    // Twitch's player logic without a diagnostic. Worker stays alive on
-                    // throw (vaft hooks installed above), but Twitch's logic wouldn't run.
-                    try { eval(workerString); } catch (e) { console.error('[AD DEBUG] Worker eval failed — Twitch player logic not loaded:', e); }
+                    self.__rteVaftWorkerHook = true;
+                    } catch (error) {
+                        self.fetch = previousFetch;
+                        console.warn('[ReYohoho] VAFT worker bootstrap failed, using original fetch:', error);
+                    }
+                    })();
+                    // Keep the original script outside our lexical scope, including its directive prologue.
+                    (0, eval)(${JSON.stringify(prefetchedWorkerJs)});
                 `;
                 if (alreadyHooked) {
                     super(twitchBlobUrl, options);
@@ -473,6 +481,10 @@
                     injectedBlobUrl = URL.createObjectURL(new Blob([newBlobStr]));
                     super(injectedBlobUrl, options);
                 }
+                try {
+                    this.__rteWorkerHooks = { ...this.__rteWorkerHooks, vaft: alreadyHooked ? 'preexisting' : 'injected' };
+                    window.__rteDiagnostics?.record('worker.hook', { workerId: this.__rteWorkerId, mode: 'vaft', action: this.__rteWorkerHooks.vaft });
+                } catch (_) {}
                 twitchWorkers.length = 0;
                 twitchWorkers.push(this);
                 this.addEventListener('message', (e) => {
@@ -519,6 +531,9 @@
                 this.addEventListener('error', (e) => {
                     if (crashed) return;
                     crashed = true;
+                    const recovery = window.__reyohohoPlayerRecovery;
+                    if (recovery ? !recovery.canReload('worker')
+                        : playerBufferState.lastReloadAt && Date.now() - playerBufferState.lastReloadAt < 15000) return;
                     console.log('[AD DEBUG] IVS WASM worker crashed: ' + ((e && e.message) || 'unknown error') + ' — triggering hard reload to recover');
                     try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
                         console.log('[AD DEBUG] Worker crash recovery failed: ' + err.message);
@@ -760,15 +775,18 @@ function createMediaSequencer(log) {
         }
 
         const first = kept[0].seq;
+        // Another quality may still serve older mapped segments and their boundaries.
+        const oldest = Math.min(first, ...outSeq.values());
         for (const d of [...discontinuities]) {
-            if (d < first) {
+            if (d < oldest) {
                 discontinuities.delete(d);
                 discontinuityBase++;
             }
         }
+        const playlistDiscontinuityBase = discontinuityBase + [...discontinuities].filter(d => d < first).length;
 
         const out = [...header, '#EXT-X-MEDIA-SEQUENCE:' + first];
-        if (discontinuityBase > 0) out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + discontinuityBase);
+        if (playlistDiscontinuityBase > 0) out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + playlistDiscontinuityBase);
         let lastMap = null;
         for (const s of kept) {
             if (discontinuities.has(s.seq)) out.push('#EXT-X-DISCONTINUITY');
@@ -1160,6 +1178,9 @@ function createMediaSequencer(log) {
         let inCueOut = false;
         const liveSegments = [];
         const lines = textStr.split(/\r?\n/);
+        // URI-only recovery cannot preserve an fMP4 fragment's initialization map.
+        const hasMap = lines.some(line => line.startsWith('#EXT-X-MAP:'));
+        if (hasMap) streamInfo.RecoverySegments = [];
         const newAdUrl = 'https://twitch.tv';
         // Log ad tracking attribute names once per stream (helps identify new beacons)
         if (!streamInfo.HasLoggedAdAttributes) {
@@ -1279,7 +1300,7 @@ function createMediaSequencer(log) {
         }
         // Cache live segments for recovery (plus the MEDIA-SEQUENCE of the oldest cached segment,
         // so the player accepts injected recovery segments as the correct position in the stream)
-        if (liveSegments.length > 0) {
+        if (liveSegments.length > 0 && !hasMap) {
             streamInfo.RecoverySegments = liveSegments.slice(-6);
             const seq = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1]);
             if (!isNaN(seq)) {
@@ -1308,7 +1329,7 @@ function createMediaSequencer(log) {
                 return streamInfo.LastCleanNativeM3U8;
             }
             // Fallback: per-segment recovery cache (existing behavior)
-            if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
+            if (!hasMap && streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
                 console.log('[AD DEBUG] All segments stripped — restoring ' + streamInfo.RecoverySegments.length + ' recovery segments');
                 if (streamInfo.RecoveryStartSeq !== undefined) {
                     for (let j = 0; j < lines.length; j++) {
@@ -1380,6 +1401,7 @@ function createMediaSequencer(log) {
     function getStreamUrlForResolution(encodingsM3u8, resolutionInfo) {
         const encodingsLines = encodingsM3u8.split(/\r?\n/);
         const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);
+        const targetCodec = videoCodecFamily(resolutionInfo.Codecs);
         let matchedResolutionUrl = null;
         let matchedFrameRate = false;
         let closestResolutionUrl = null;
@@ -1393,6 +1415,7 @@ function createMediaSequencer(log) {
             const nextLine = encodingsLines[i + 1]?.trim();
             if (encodingsLines[i].startsWith('#EXT-X-STREAM-INF') && nextLine && !nextLine.startsWith('#') && (nextLine.includes('.m3u8') || nextLine.includes('://'))) {
                 const attributes = parseAttributes(encodingsLines[i]);
+                if (targetCodec !== 'unknown' && videoCodecFamily(attributes['CODECS']) !== targetCodec) continue;
                 const resolution = attributes['RESOLUTION'];
                 const frameRate = attributes['FRAME-RATE'];
                 if (resolution) {
@@ -1412,7 +1435,7 @@ function createMediaSequencer(log) {
                 }
             }
         }
-        return closestResolutionUrl;
+        return matchedResolutionUrl || closestResolutionUrl;
     }
     // Core ad-blocking logic: detect ads in m3u8, fetch backup streams, strip ad segments
     async function processM3U8(url, textStr, realFetch) {
@@ -1798,6 +1821,7 @@ function createMediaSequencer(log) {
                     if (encodingsM3u8) {
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
+                            if (!streamM3u8Url) continue;
                             const streamM3u8Response = await realFetch(streamM3u8Url);
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();

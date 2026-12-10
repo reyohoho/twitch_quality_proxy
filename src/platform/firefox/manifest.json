@@ -11,21 +11,33 @@
     "storage",
     "https://usher.ttvnw.net/*",
     "https://*.twitch.tv/*",
-    "https://ext.rte.net.ru/*"
+    "https://ext.rte.net.ru/*",
+    "alarms"
   ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": [
+      "background.js"
+    ],
     "persistent": true
   },
   "content_scripts": [
     {
-      "matches": ["https://www.twitch.tv/*", "https://twitch.tv/*"],
-      "js": ["content.js"],
-      "css": ["styles.css"],
+      "matches": [
+        "https://www.twitch.tv/*",
+        "https://twitch.tv/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
       "run_at": "document_start"
     }
   ],
-  "web_accessible_resources": ["static/tubernet.png"],
+  "web_accessible_resources": [
+    "static/tubernet.png"
+  ],
   "applications": {
     "gecko": {
       "id": "reyohoho-twitch-proxy2@rhhhhhhh.live",

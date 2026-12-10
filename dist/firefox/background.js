@@ -8,7 +8,7 @@ const api = typeof browser !== 'undefined' ? browser : chrome;
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.4';
+const VERSION = '2.8.10';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
@@ -36,6 +36,8 @@ const PROXY_PROVIDERS = [
     // TTV LOL API: the query is percent-encoded into the path, a plain one gets HTTP 500.
     { id: 'perfprod-as', label: 'PerfProd AS', live: 'https://lb-as.cdn-perfprod.com/playlist/{channel}.m3u8%3Fplatform%3Dweb%26allow_source%3Dtrue%26allow_audio_only%3Dtrue%26fast_bread%3Dtrue' }
 ];
+const DIAGNOSTICS_ENDPOINTS = Array.from({ length: 7 }, (_, i) => `https://rtp-anal${i + 1}.rte.net.ru/api/diagnostics/reports`);
+
 const PROVIDER_CHECK_CHANNEL = 'lofigirl'; // live 24/7, so a probe always has a playlist to return
 const PROVIDER_CHECK_TIMEOUT = 8000;
 
@@ -44,8 +46,9 @@ function getProxyProvider(id) {
 }
 
 // ReYohoho servers to try, the picked one first.
-function proxyServersFor(provider) {
-    return provider && provider.base ? [provider.base, ...PROXY_SERVERS.filter((s) => s !== provider.base)] : PROXY_SERVERS;
+function proxyServersFor(provider, lastAvailableProxy) {
+    const preferred = provider?.base || (provider?.id === 'auto' && PROXY_SERVERS.includes(lastAvailableProxy) ? lastAvailableProxy : null);
+    return preferred ? [preferred, ...PROXY_SERVERS.filter(s => s !== preferred)] : PROXY_SERVERS;
 }
 
 // Best variant of a master playlist as Twitch names it ("1440p60", "1080p"), or null.
@@ -66,13 +69,16 @@ function maxQualityOf(master) {
 // even when the origin is dead). The user's token goes to ReYohoho servers
 // only (in a header, out of URLs and logs), as playback sends it there.
 // Resolves { ok, ms, country, quality } or { ok: false, code }.
-async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '') {
+async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '', signal) {
     const url = provider.live
         ? provider.live.replace('{channel}', channel)
         : provider.base + 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true';
     const headers = authToken && provider.base ? { 'X-Auth-Token': authToken } : {};
     const started = Date.now();
     const ctrl = new AbortController();
+    const cancel = () => ctrl.abort(signal.reason);
+    if (signal?.aborted) return { ok: false, code: 'cancelled' };
+    signal?.addEventListener('abort', cancel, { once: true });
     const tid = setTimeout(() => ctrl.abort(), PROVIDER_CHECK_TIMEOUT);
     // Firefox MV2 content scripts get a NetworkError for hosts outside the manifest
     // permissions (even with CORS *); content.fetch sends it as the page, like Chrome.
@@ -86,9 +92,10 @@ async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, au
         const m = text.match(/USER-COUNTRY(?:",VALUE=|=)"([A-Z]{2})"/);
         return { ok: true, ms: Date.now() - started, country: m ? m[1] : null, quality: maxQualityOf(text) };
     } catch (e) {
-        return { ok: false, code: 0 };
+        return { ok: false, code: signal?.aborted ? 'cancelled' : 0 };
     } finally {
         clearTimeout(tid);
+        signal?.removeEventListener('abort', cancel);
     }
 }
 
@@ -269,50 +276,291 @@ const IRC_PROXY_SOURCE_PREFIX = 'wss://irc-ws.chat.twitch.tv';
 const IRC_PROXY_CHECK_INTERVAL = 30000; // 30 seconds
 const IRC_PROXY_CHECK_TIMEOUT = 3000;
 
-// Export for different environments
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {
-        VERSION,
-        PROXY_SERVERS,
-        PROXY_PROVIDERS,
-        PROVIDER_CHECK_CHANNEL,
-        getProxyProvider,
-        proxyServersFor,
-        maxQualityOf,
-        checkProxyProvider,
-        TEST_MODE_PARAM,
-        SPONSOR_NAME,
-        SPONSOR_DESC,
-        SPONSOR_URL_CHROMIUM,
-        SPONSOR_URL_FIREFOX,
-        TUBERNET_AD_ENABLED_URL,
-        TUBERNET_AD_FETCH_TIMEOUT,
-        fetchTubernetAdEnabled,
-        getSponsorUrl,
-        getSponsorIcon,
-        hasExtensionRuntime,
-        renderSponsorIconFallback,
-        SPONSOR_ICON,
-        MODES,
-        PROXY_CHECK_TIMEOUT,
-        CHECK_INTERVAL,
-        IRC_PROXY_HOST,
-        IRC_PROXY_TARGET_URL,
-        IRC_PROXY_SOURCE_PREFIX,
-        IRC_PROXY_CHECK_INTERVAL,
-        IRC_PROXY_CHECK_TIMEOUT,
-        RUSSIA_ONLY_ENDPOINT_PATH,
-        RUSSIA_ONLY_STORAGE_KEY,
-        RUSSIA_ONLY_LS_KEY,
-        RUSSIA_ONLY_FETCH_INTERVAL,
-        RUSSIA_ONLY_FETCH_TIMEOUT,
-        extractTwitchChannelFromUsherUrl,
-        fetchRussiaOnlyChannels
-    };
+
+
+function createDiagnosticId() {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Self-contained so the same recorder can run inside the existing player Workers.
+function createDiagnosticRecorder(source, emit) {
+    const events = [];
+    let dropped = 0;
+    function clean(value, depth = 0) {
+        if (value == null) return null;
+        if (typeof value === 'boolean') return value;
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value === 'string') return value
+            .replace(/https?:\/\/[^\s"'<>]+/gi, url => url.replace(/\/\/[^/@\s]+:[^/@\s]+@/, '//').split(/[?#]/)[0])
+            .replace(/\b(?:Bearer|OAuth)\s+[^\s,;"']+/gi, '[credential]')
+            .replace(/((?:["']?(?:access[_-]?token|auth(?:orization)?|auth-token|token|sig(?:nature)?|password|cookie|client[_-]?integrity|device[_-]?id)["']?)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+            .replace(/\b[A-Za-z0-9_+/=-]{48,}\b/g, '[opaque]')
+            .slice(0, 1200);
+        if (depth >= 4) return '[depth]';
+        if (value instanceof Error || (value && typeof value.stack === 'string')) {
+            return { name: clean(value.name), message: clean(value.message), stack: clean(value.stack) };
+        }
+        if (Array.isArray(value)) return value.slice(0, 24).map(v => clean(v, depth + 1));
+        if (typeof value !== 'object') return String(value).slice(0, 80);
+        const result = {};
+        for (const key of Object.keys(value).slice(0, 32)) {
+            if (/token|auth|cookie|password|secret|signature|^sig$|integrity|device.?id|^headers$|^body$|^value$|^__proto__$|^constructor$|^prototype$/i.test(key)) continue;
+            try { result[key.slice(0, 80)] = clean(value[key], depth + 1); } catch (_) {}
+        }
+        return result;
+    }
+    function record(type, data, at = Date.now()) {
+        try {
+            let safe = clean(data);
+            if (JSON.stringify(safe).length > 5000) safe = { truncated: true, summary: JSON.stringify(safe).slice(0, 1200) };
+            const event = { at, source: source.slice(0, 40), type: String(type).slice(0, 60), data: safe };
+            if (emit) emit(event);
+            else {
+                events.push(event);
+                if (events.length > 128) { events.shift(); dropped++; }
+            }
+        } catch (_) {}
+    }
+    function captureConsole() {
+        for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+            const original = console[level];
+            if (typeof original !== 'function') continue;
+            console[level] = function (...args) {
+                try {
+                    if (typeof args[0] === 'string' && /\[(?:ReYohoho|AD DEBUG)/i.test(args[0])) record('console.' + level, args);
+                } catch (_) {}
+                return Reflect.apply(original, this, args);
+            };
+        }
+    }
+    return { record, clean, captureConsole, events, get dropped() { return dropped; } };
+}
+
+// One bounded snapshot correlates route selection with the page's playback observation.
+function recordDiagnosticProxyCheck(recorder, attempt, result) {
+    try {
+        if (!recorder) return null;
+        const state = { attempt: attempt?.attempt || createDiagnosticId(), startedAt: attempt?.startedAt ?? Date.now(),
+            ...result, at: Date.now() };
+        recorder.proxyCheck = state;
+        recorder.record('proxy.selection', state);
+        return state;
+    } catch (_) { return null; }
+}
+
+function diagnosticNetworkUrl(raw) {
+    try {
+        const url = new URL(raw);
+        if (!/^https?:$/.test(url.protocol) || url.pathname === '/api/diagnostics/reports') return null;
+        if (!(url.hostname === 'twitch.tv' || url.hostname.endsWith('.twitch.tv')
+            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru')
+            || url.hostname.endsWith('.luminous.dev') || url.hostname.endsWith('.cdn-perfprod.com'))) return null;
+        // Paths are useful for playlist/segment correlation; query strings can contain account credentials.
+        return { host: url.hostname, path: url.pathname.slice(0, 400), kind: /usher\.ttvnw/.test(url.href) ? 'master'
+            : /\.m3u8$|\/playlist\//.test(url.pathname) ? 'playlist'
+            : /\.(?:ts|m4s|mp4|aac)$/.test(url.pathname) ? 'segment' : 'other' };
+    } catch (_) { return null; }
+}
+
+function createDiagnosticsDelivery(storage, request, endpoints, clock = Date.now) {
+    const PREFIX = 'rteDiagnosticReport:';
+    const ID_KEY = 'rteDiagnosticInstallation';
+    const TTL = 24 * 60 * 60 * 1000;
+    let active = false, serial = Promise.resolve();
+    function exclusive(fn) {
+        const task = serial.then(fn, fn);
+        serial = task.catch(() => {});
+        return task;
+    }
+    async function pending() {
+        const all = await storage.get(null);
+        const items = [];
+        for (const [key, item] of Object.entries(all)) {
+            if (!key.startsWith(PREFIX)) continue;
+            if (!item?.report || clock() - item.report.createdAt > TTL) await storage.remove(key);
+            else items.push({ key, ...item });
+        }
+        return items.sort((a, b) => a.report.createdAt - b.report.createdAt);
+    }
+    async function installationId() {
+        const settings = await storage.get([ID_KEY]);
+        const id = settings[ID_KEY] || createDiagnosticId();
+        if (!settings[ID_KEY]) await storage.set({ [ID_KEY]: id });
+        return id;
+    }
+    async function enqueue(input) {
+        return exclusive(async () => {
+            const report = { ...input, installationId: await installationId() };
+            const bytes = new TextEncoder().encode(JSON.stringify(report)).length;
+            if (bytes > 64 * 1024 || !/^[\da-f-]{36}$/i.test(report.id)) throw new Error('Invalid diagnostic report');
+            const items = await pending();
+            while (items.length >= 32) await storage.remove(items.shift().key);
+            await storage.set({ [PREFIX + report.id]: { report, attempts: 0, nextAt: 0 } });
+            return true;
+        });
+    }
+    async function drain() {
+        if (active) return;
+        active = true;
+        try {
+            // One bounded batch per wake-up keeps service-worker work below its lifetime limits.
+            const items = (await pending()).filter(i => i.nextAt <= clock()).slice(0, 2);
+            for (const item of items) {
+                let accepted = false;
+                const offset = parseInt(item.report.installationId.slice(0, 4), 16) % endpoints.length;
+                for (let i = 0; i < endpoints.length; i++) {
+                    const controller = new AbortController();
+                    const timeout = setTimeout(() => controller.abort(), 4000);
+                    try {
+                        const response = await request(endpoints[(offset + i) % endpoints.length], {
+                            method: 'POST', body: JSON.stringify(item.report),
+                            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+                            // Ordinary CORS, not privileged cross-origin access requiring new host permissions.
+                            mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal
+                        });
+                        if (!response.ok) continue;
+                        const ack = await response.json();
+                        if (ack.accepted === true && ack.id === item.report.id) { accepted = true; break; }
+                    } catch (_) { /* The next first-party server may be reachable. */ }
+                    finally { clearTimeout(timeout); }
+                }
+                await exclusive(async () => {
+                    if (accepted) await storage.remove(item.key);
+                    else {
+                        const current = await storage.get([item.key]);
+                        if (!current[item.key]) return;
+                        const attempts = Math.min(item.attempts + 1, 12);
+                        const nextAt = clock() + Math.min(3600000, 30000 * 2 ** attempts) + Math.floor(Math.random() * 10000);
+                        await storage.set({ [item.key]: { report: item.report, attempts, nextAt } });
+                    }
+                });
+            }
+        } finally { active = false; }
+    }
+    return { enqueue, drain, getInstallationId: () => exclusive(installationId) };
 }
 
 
+
+// Shared background diagnostics for Chromium MV3 and Firefox MV2.
+(function startBackgroundDiagnostics() {
+    const api = typeof browser !== 'undefined' ? browser : chrome;
+    const recorder = createDiagnosticRecorder('background');
+    globalThis.__rteDiagnostics = recorder;
+    recorder.captureConsole();
+    const delivery = createDiagnosticsDelivery(api.storage.local, fetch.bind(globalThis), DIAGNOSTICS_ENDPOINTS);
+    const tabs = new Map(), requests = new Map();
+    function tabRecorder(tabId) {
+        if (!tabs.has(tabId)) {
+            if (tabs.size >= 64) tabs.delete(tabs.keys().next().value);
+            tabs.set(tabId, { recorder: createDiagnosticRecorder('webRequest'), counts: new Map() });
+        }
+        return tabs.get(tabId);
+    }
+    function observe(details, error) {
+        const start = requests.get(details.requestId);
+        requests.delete(details.requestId);
+        if (details.tabId < 0) return;
+        const url = diagnosticNetworkUrl(details.url);
+        if (!url) return;
+        const tab = tabRecorder(details.tabId);
+        const data = { ...url, status: details.statusCode, error, ms: start ? Math.max(0, Math.round(details.timeStamp - start.at)) : null,
+            type: details.type, fromCache: details.fromCache, remoteIp: details.ip };
+        const key = url.host + ':' + url.kind + ':' + (error || details.statusCode);
+        if (!tab.counts.has(key) && tab.counts.size < 64) tab.counts.set(key, { host: url.host, kind: url.kind, status: details.statusCode, error, count: 0, totalMs: 0, maxMs: 0 });
+        const count = tab.counts.get(key);
+        if (count) { count.count++; count.totalMs += data.ms || 0; count.maxMs = Math.max(count.maxMs, data.ms || 0); }
+        if (error || details.statusCode >= 400 || url.kind === 'master' || data.ms > 2000) tab.recorder.record(error || details.statusCode >= 400 ? 'network.error' : 'network.request', data);
+    }
+    // Keep the existing host grants: adding CDN hosts here must not expand update permissions.
+    const filter = { urls: ['https://*.twitch.tv/*', 'https://usher.ttvnw.net/*', 'https://ext.rte.net.ru/*'] };
+    api.webRequest.onBeforeRequest.addListener(details => {
+        if (details.tabId < 0 || !diagnosticNetworkUrl(details.url)) return;
+        if (requests.size >= 2048) requests.delete(requests.keys().next().value);
+        requests.set(details.requestId, { at: details.timeStamp });
+    }, filter);
+    api.webRequest.onCompleted.addListener(details => observe(details), filter);
+    api.webRequest.onErrorOccurred.addListener(details => observe(details, details.error), filter);
+    api.webRequest.onBeforeRedirect.addListener(details => {
+        if (details.tabId < 0 || !diagnosticNetworkUrl(details.url)) return;
+        tabRecorder(details.tabId).recorder.record('network.redirect', { from: diagnosticNetworkUrl(details.url), to: diagnosticNetworkUrl(details.redirectUrl), status: details.statusCode });
+    }, filter);
+    if (api.tabs?.onRemoved) api.tabs.onRemoved.addListener(tabId => tabs.delete(tabId));
+    api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+        if (!['diagnosticReport', 'getDiagnosticId'].includes(message?.type)) return false;
+        (async () => {
+            let restoreNetwork;
+            try {
+                if (sender.id !== api.runtime.id || !/^https:\/\/(?:[^/]+\.)?twitch\.tv\//.test(sender.url || '') || !sender.tab) throw new Error('Invalid diagnostic sender');
+                if (message.type === 'getDiagnosticId') {
+                    sendResponse({ installationId: await delivery.getInstallationId() });
+                    return;
+                }
+                const report = message.report;
+                if (!report || report.schema !== 1 || !/^[\da-f-]{36}$/i.test(report.id) || !/^[\da-f-]{36}$/i.test(report.sessionId)
+                    || !Array.isArray(report.events) || report.events.length > 128 || typeof report.version !== 'string'
+                    || !Number.isFinite(report.createdAt) || Math.abs(Date.now() - report.createdAt) > 86400000
+                    || JSON.stringify(report).length > 65536) throw new Error('Invalid diagnostic payload');
+                const tab = tabs.get(sender.tab.id);
+                const contentEvents = report.events.slice(-64).map(event => ({ at: event.at, source: String(event.source).slice(0, 40), type: String(event.type).slice(0, 60), data: recorder.clean(event.data) }));
+                const networkEvents = tab ? tab.recorder.events.splice(0) : [];
+                const counts = tab ? tab.counts : new Map();
+                if (tab) {
+                    // New requests must enter a separate batch while storage is pending.
+                    tab.counts = new Map();
+                    restoreNetwork = () => {
+                        tab.recorder.events.unshift(...networkEvents);
+                        tab.recorder.events.splice(0, Math.max(0, tab.recorder.events.length - 128));
+                        for (const [key, old] of counts) {
+                            const current = tab.counts.get(key);
+                            if (current) {
+                                current.count += old.count;
+                                current.totalMs += old.totalMs;
+                                current.maxMs = Math.max(current.maxMs, old.maxMs);
+                            } else if (tab.counts.size < 64) tab.counts.set(key, old);
+                        }
+                    };
+                }
+                const events = [...contentEvents, ...networkEvents.slice(-40), ...recorder.events.slice(-16)];
+                if (counts.size) events.push({ at: Date.now(), source: 'webRequest', type: 'network.summary', data: [...counts.values()] });
+                events.sort((a, b) => a.at - b.at);
+                const context = recorder.clean({ ...report.context, sessionAccess: recorder.sessionAccess || null, backgroundVersion: api.runtime.getManifest().version, networkCoverage: 'webRequest', networkSummary: 'since-last-accepted-report' });
+                const safe = { ...report, version: report.version.slice(0, 40), reason: String(report.reason).slice(0, 40),
+                    platform: api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chromium', context, events: events.slice(-128) };
+                while (new TextEncoder().encode(JSON.stringify(safe)).length > 62000 && safe.events.length) safe.events.shift();
+                const accepted = await delivery.enqueue(safe);
+                if (!accepted) restoreNetwork?.();
+                restoreNetwork = null;
+                sendResponse({ accepted });
+                if (accepted) delivery.drain().catch(() => {});
+            } catch (_) { restoreNetwork?.(); sendResponse({ accepted: false }); }
+        })();
+        return true;
+    });
+    if (typeof addEventListener === 'function') {
+        addEventListener('error', event => recorder.record('javascript.error', { message: event.message, error: event.error }));
+        addEventListener('unhandledrejection', event => recorder.record('javascript.rejection', event.reason));
+    }
+    // Alarms survive MV3 worker suspension; persisted report keys survive browser restarts.
+    api.alarms.onAlarm.addListener(alarm => {
+        if (alarm.name !== 'rte-diagnostics-retry') return;
+        for (const [id, request] of requests) if (Date.now() - request.at > 120000) requests.delete(id);
+        delivery.drain().catch(() => {});
+    });
+    (async () => {
+        await api.alarms.create('rte-diagnostics-retry', { periodInMinutes: 1 });
+        await delivery.drain();
+    })().catch(() => {});
+})();
+
+
 let currentProxyUrl = null;
+let lastAvailableProxy = null;
 let proxyCheckInProgress = false;
 let lastCheckTime = 0;
 let proxyListener = null;
@@ -373,7 +621,7 @@ function isRussiaOnlyUsherUrlFromSet(url) {
 // Load extension enabled state
 async function loadExtensionState() {
     try {
-        const result = await api.storage.local.get(['extensionEnabled', 'hideAudioOnlyEnabled', 'proxyProvider']);
+        const result = await api.storage.local.get(['extensionEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'lastAvailableProxy']);
         if (typeof result.extensionEnabled === 'boolean') {
             extensionEnabled = result.extensionEnabled;
         }
@@ -381,6 +629,7 @@ async function loadExtensionState() {
             hideAudioOnlyEnabled = result.hideAudioOnlyEnabled;
         }
         proxyProvider = getProxyProvider(result.proxyProvider);
+        lastAvailableProxy = PROXY_SERVERS.includes(result.lastAvailableProxy) ? result.lastAvailableProxy : null;
         console.log(`[ReYohoho] Extension enabled: ${extensionEnabled}, hideAudioOnly: ${hideAudioOnlyEnabled}, provider: ${proxyProvider.id}`);
     } catch (e) {
         console.error('[ReYohoho] Error loading extension state:', e);
@@ -391,22 +640,65 @@ async function loadExtensionState() {
 // ReYohoho Twitch Proxy - Proxy Checker
 // ============================================
 
+// Read only already-granted origins; a readable empty jar is not a permission failure.
+async function getTwitchAuthCookie(cookies, permissions) {
+    let readable = false, lastError, found = null;
+    const origins = [];
+    for (const url of ['https://www.twitch.tv/', 'https://twitch.tv/']) {
+        const result = { origin: url, lookup: 'not-checked', granted: null };
+        origins.push(result);
+        if (found) continue;
+        try {
+            const cookie = await cookies.get({ url, name: 'auth-token' });
+            readable = true;
+            result.lookup = cookie?.value ? 'present' : 'absent';
+            if (cookie?.value) found = cookie;
+        } catch (error) { result.lookup = 'error'; lastError = error; }
+    }
+    // Record only outcomes and relevant grants, never cookie objects or arbitrary browser errors.
+    try {
+        if (globalThis.__rteDiagnostics) {
+            let apiGranted = null;
+            if (permissions?.contains) {
+                try { apiGranted = await permissions.contains({ permissions: ['cookies'] }); } catch (_) {}
+                for (const result of origins) {
+                    try { result.granted = await permissions.contains({ origins: [result.origin + '*'] }); } catch (_) {}
+                }
+            }
+            const state = { result: found ? 'present' : readable ? 'absent' : 'unreadable', apiGranted, origins, checkedAt: Date.now() };
+            globalThis.__rteDiagnostics.sessionAccess = state;
+            globalThis.__rteDiagnostics.record('session.access', state);
+        }
+    } catch (_) {}
+    if (!readable) throw lastError;
+    return found;
+}
+
 // A ReYohoho server is usable when /proxy/status answers and its playlist
 // builds aren't at the in-flight cap: past it the server answers playlists
 // with 503 at once, while plain relays (the old HEAD google.com check) still pass.
-async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT) {
+async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT, signal) {
     console.log(`[ReYohoho] Checking proxy: ${proxyUrl}`);
-    try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const controller = new AbortController();
+    let selectionAborted = false;
+    const abortForSelection = () => {
+        selectionAborted = true;
+        controller.abort(signal.reason);
+    };
+    if (signal) {
+        if (signal.aborted) abortForSelection();
+        else signal.addEventListener('abort', abortForSelection, { once: true });
+    }
+    const timeoutId = setTimeout(() => controller.abort(), timeout);
 
+    try {
         const response = await fetch(proxyUrl + "proxy/status", {
             cache: "no-store",
             mode: "cors",
             signal: controller.signal
         });
         const status = response.ok ? await response.json() : null;
-        clearTimeout(timeoutId);
+        if (selectionAborted) return false;
 
         const load = status && status.overload;
         // 90%: a sample at the cap misses the 503s right after it, the cap is hit in bursts.
@@ -415,26 +707,61 @@ async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT) {
         console.log(`[ReYohoho] Proxy ${proxyUrl} status: ${isAvailable ? "Available" : "Unavailable"} (${response.status}${load ? `, inflight ${load.inflight}/${load.maxInflight}` : ""})`);
         return isAvailable;
     } catch (error) {
+        if (selectionAborted) return false;
         console.error(`[ReYohoho] Proxy ${proxyUrl} check failed:`, error.name, error.message);
         return false;
+    } finally {
+        clearTimeout(timeoutId);
+        if (signal) signal.removeEventListener('abort', abortForSelection);
     }
 }
 
-// All checked at once (a hung server costs one timeout, not one each), the
-// first usable one in `servers` order wins.
-async function findAvailableProxy(servers = PROXY_SERVERS) {
+// Starts ordered probes 100ms apart so a quick preferred result avoids needless checks.
+function staggeredChecks(items, check) {
+    const controller = new AbortController();
+    const timers = [];
+    const checks = items.map((item, index) => new Promise((resolve) => {
+        const start = () => {
+            timers[index] = undefined;
+            if (controller.signal.aborted) return resolve();
+            check(item, controller.signal).then(resolve);
+        };
+        if (index) timers[index] = setTimeout(start, index * 100);
+        else start();
+    }));
+    return {
+        checks,
+        cancel() {
+            controller.abort('rte-proxy-selected');
+            for (const timer of timers) if (timer !== undefined) clearTimeout(timer);
+        }
+    };
+}
+
+// Staggered to avoid starting spares when the preferred server answers quickly;
+// the first usable one in `servers` order still wins.
+async function findAvailableProxy(servers = PROXY_SERVERS, onResult) {
     console.log("[ReYohoho] Starting search for available proxy...");
 
-    const checks = servers.map((s) => checkSingleProxy(s));
-    for (let i = 0; i < servers.length; i++) {
-        if (await checks[i]) {
-            console.log(`[ReYohoho] Found available proxy: ${servers[i]}`);
-            return servers[i];
+    const scheduled = staggeredChecks(servers, (server, signal) => checkSingleProxy(server, PROXY_CHECK_TIMEOUT, signal));
+    let selected = null;
+    let failed = 0;
+    try {
+        for (let i = 0; i < servers.length; i++) {
+            if (await scheduled.checks[i]) {
+                selected = servers[i];
+                console.log(`[ReYohoho] Found available proxy: ${selected}`);
+                return selected;
+            }
+            failed++;
         }
-    }
 
-    console.warn("[ReYohoho] No available proxy found");
-    return null;
+        console.warn("[ReYohoho] No available proxy found");
+        return null;
+    } finally {
+        scheduled.cancel();
+        try { onResult?.({ selected, failed }); } catch (_) {}
+    }
 }
 
 // Third-party provider for live playlists: the picked one while it answers,
@@ -445,20 +772,21 @@ async function findLiveProvider(picked, reyohohoBase) {
     const order = PROXY_PROVIDERS
         .filter((p) => p.live && (p === picked || !reyohohoBase))
         .sort((a, b) => (b === picked) - (a === picked));
-    const checks = order.map((p) => checkProxyProvider(p));
-    for (let i = 0; i < order.length; i++) {
-        const r = await checks[i];
-        // 404 = up, only the probe channel is offline; 403/429/5xx/no answer = can't serve us
-        if (r.ok || r.code === 404) return order[i];
-        console.warn(`[ReYohoho] Live provider ${order[i].id} unavailable (${r.code})`);
+    const scheduled = staggeredChecks(order, (provider, signal) => checkProxyProvider(provider, undefined, '', signal));
+    try {
+        for (let i = 0; i < order.length; i++) {
+            const r = await scheduled.checks[i];
+            // 404 = up, only the probe channel is offline; 403/429/5xx/no answer = can't serve us
+            if (r.ok || r.code === 404) return order[i];
+            console.warn(`[ReYohoho] Live provider ${order[i].id} unavailable (${r.code})`);
+        }
+        return null;
+    } finally {
+        scheduled.cancel();
     }
-    return null;
 }
 
-// Export for different environments
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { checkSingleProxy, findAvailableProxy, findLiveProvider };
-}
+
 
 
 function createProxyListener(authToken = "") {
@@ -509,7 +837,18 @@ function createProxyListener(authToken = "") {
     };
 }
 
+let proxyRulesUpdate = Promise.resolve();
 async function updateProxyRules(enable) {
+    const previous = proxyRulesUpdate;
+    let release;
+    proxyRulesUpdate = new Promise(resolve => { release = resolve; });
+    await previous;
+    try {
+        return await replaceProxyRules(enable);
+    } finally { release(); }
+}
+
+async function replaceProxyRules(enable) {
     console.log("[ReYohoho] Updating proxy rules, enable:", enable);
     try {
         if (proxyListener) {
@@ -518,14 +857,11 @@ async function updateProxyRules(enable) {
             console.log("[ReYohoho] Proxy listener removed");
         }
 
-        if (enable) {
+        if (enable && extensionEnabled) {
             let authToken = "";
 
             try {
-                const cookie = await api.cookies.get({
-                    url: "https://twitch.tv",
-                    name: "auth-token"
-                });
+                const cookie = await getTwitchAuthCookie(api.cookies, api.permissions);
                 if (cookie && cookie.value) {
                     authToken = "&auth=" + cookie.value;
                     console.log("[ReYohoho] Auth token retrieved");
@@ -542,22 +878,26 @@ async function updateProxyRules(enable) {
                 },
                 ["blocking"]
             );
+            proxyStatus = extensionEnabled ? 'active' : 'disabled';
             console.log("[ReYohoho] Proxy listener enabled");
         }
+        return true;
     } catch (error) {
+        proxyStatus = 'error';
+        lastCheckTime = 0;
         console.error("[ReYohoho] Error updating proxy rules:", error);
+        return false;
     }
 }
 
 async function checkAndUpdateProxy() {
-    if (proxyCheckInProgress) return;
-
-    // Check if extension is disabled
+    // Disabling must clear the route even while an earlier probe is still running.
     if (!extensionEnabled) {
         proxyStatus = 'disabled';
         await updateProxyRules(false);
         return;
     }
+    if (proxyCheckInProgress) return;
 
     const now = Date.now();
     if (now - lastCheckTime < CHECK_INTERVAL) {
@@ -567,9 +907,12 @@ async function checkAndUpdateProxy() {
     proxyCheckInProgress = true;
     lastCheckTime = now;
     proxyStatus = 'checking';
+    const previousRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
+    const attempt = recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, null, { status: 'checking' });
+    let probeResult = { failed: 0 };
 
     try {
-        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider));
+        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; });
         currentProxyUrl = availableProxy;
         liveProvider = await findLiveProvider(proxyProvider, availableProxy);
 
@@ -578,23 +921,34 @@ async function checkAndUpdateProxy() {
             await updateProxyRules(false);
         } else {
             await updateProxyRules(true);
-            proxyStatus = 'active';
         }
     } catch (error) {
         proxyStatus = 'error';
         console.error('[ReYohoho] Error in checkAndUpdateProxy:', error);
     } finally {
+        if (extensionEnabled && proxyProvider.id === 'auto' && proxyStatus === 'active' && currentProxyUrl && currentProxyUrl !== lastAvailableProxy) {
+            lastAvailableProxy = currentProxyUrl;
+            try { await api.storage.local.set({ lastAvailableProxy }); }
+            catch (_) { console.warn('[ReYohoho] Could not remember the available proxy'); }
+        }
+        const nextRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
+        const changed = !!previousRoute && previousRoute !== nextRoute;
+        recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: extensionEnabled ? proxyStatus : 'disabled',
+            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed,
+            changed, observe: extensionEnabled && (changed || probeResult.failed > 0) });
         proxyCheckInProgress = false;
     }
 }
 
 // Message listener
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message.type === 'diagnosticReport') return false;
     if (message.type === 'getProxyStatus') {
         sendResponse({
             proxyUrl: currentProxyUrl,
             status: extensionEnabled ? proxyStatus : 'disabled',
             lastInterceptTime: lastInterceptTime,
+            check: globalThis.__rteDiagnostics?.proxyCheck || null,
             interceptCount: interceptCount,
             extensionEnabled: extensionEnabled,
             provider: proxyProvider.id,

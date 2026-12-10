@@ -169,8 +169,8 @@
     const originalWorker = window.Worker;
     window.Worker = function (scriptURL, options) {
         if (!new.target) throw new TypeError('Worker requires new');
-        // Skip if extension is disabled
-        if (!extensionEnabled) {
+        // Skip disabled and module workers: this bootstrap uses classic importScripts.
+        if (!extensionEnabled || options?.type === 'module') {
             return Reflect.construct(originalWorker, [scriptURL, options], new.target);
         }
 
@@ -190,7 +190,7 @@
 
             const russiaOnlyJsonLiteral = JSON.stringify(Array.from(RUSSIA_ONLY_CHANNELS));
 
-            const proxyCode = `
+            const proxyCode = (window.__rteDiagnosticWorkerSource || '') + `
                 (function() {
                     const PROXY_URL = ${JSON.stringify(proxyRoute)};
                     const AUTH_TOKEN = '${authTokenNow}';
@@ -270,11 +270,16 @@
                 })();
             `;
 
-            const blob = createWorkerScriptBlob(workerCode, proxyCode);
-            const newBlobURL = URL.createObjectURL(blob);
+            const patched = createWorkerScriptURL(workerCode, proxyCode);
+            let worker;
+            try { worker = Reflect.construct(originalWorker, [patched.url, options], new.target); }
+            catch (error) { patched.revoke(); throw error; }
+            worker.addEventListener('message', patched.revoke, { once: true });
+            worker.addEventListener('error', patched.revoke, { once: true });
+            const terminate = worker.terminate;
+            worker.terminate = function () { patched.revoke(); return terminate.call(this); };
 
             console.log('[ReYohoho] Created patched worker with proxy hooks');
-            const worker = Reflect.construct(originalWorker, [newBlobURL, options], new.target);
 
             // Listen for intercept messages from worker
             worker.addEventListener('message', function (e) {
@@ -380,13 +385,20 @@
     (async function findBestProxy() {
         if (!extensionEnabled) return;
         await null; // the shared helpers and constants below this header exist after this tick
-        const order = savedProvider.base ? [savedProvider.base, ...PROXY_SERVERS.filter((s) => s !== savedProvider.base)] : PROXY_SERVERS;
-        const base = (await findAvailableProxy(order)) || '';
-        const live = await findLiveProvider(getProxyProvider(savedProvider.id), base);
+        const provider = getProxyProvider(savedProvider.id);
+        const cachedProxy = localStorage.getItem('reyohoho_last_available_proxy');
+        const order = proxyServersFor(provider, cachedProxy);
+        const attempt = recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, null, { status: 'checking' });
+        let probeResult = { failed: 0 };
+        const base = (await findAvailableProxy(order, result => { probeResult = result; })) || '';
+        const live = await findLiveProvider(provider, base);
         proxyRoute = base;
         liveRoute = live ? live.live : '';
         localStorage.setItem('reyohoho_proxy_url', proxyRoute);
         localStorage.setItem('reyohoho_live_url', liveRoute);
+        if (provider.id === 'auto' && base) localStorage.setItem('reyohoho_last_available_proxy', base);
+        recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: base || live ? 'active' : 'direct',
+            proxy: base || null, live: live?.id || null, failed: probeResult.failed, changed: false, observe: probeResult.failed > 0 });
         console.log('[ReYohoho] Route: proxy ' + (proxyRoute || 'direct') + ', live ' + (live ? live.id : '-'));
     })();
 })();

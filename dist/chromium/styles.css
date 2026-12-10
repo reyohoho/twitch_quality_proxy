@@ -69,7 +69,48 @@
     font-variant-numeric: tabular-nums;
 }
 
-/* Status pill: text from JS, dot from currentColor */
+/* ---------- Diagnostic support ID ---------- */
+
+.reyohoho-diag {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 6px 8px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--rh-border);
+}
+
+.reyohoho-diag-id {
+    width: 100%;
+    min-width: 0;
+    padding: 4px;
+    border: 1px solid var(--rh-border-strong);
+    border-radius: 4px;
+    background: var(--rh-sunken);
+    color: var(--rh-text);
+    font-family: monospace;
+    font-size: 11px;
+    user-select: text;
+}
+
+.reyohoho-diag-copy {
+    min-inline-size: 24px;
+    min-block-size: 28px;
+    padding: 4px 8px;
+    border: 1px solid var(--rh-border-strong);
+    border-radius: 4px;
+    background: var(--rh-hover);
+    color: var(--rh-text);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.reyohoho-diag-copy:disabled { opacity: 0.5; cursor: default; }
+.reyohoho-diag-copy:focus-visible, .reyohoho-diag-id:focus-visible { outline: 2px solid var(--rh-accent-hover); outline-offset: 2px; }
+.reyohoho-diag > .reyohoho-row-desc { grid-column: 1 / -1; }
+
+/* Status pill: text from JS, dot from CSS (data-status). */
 .reyohoho-proxy-status {
     display: inline-flex;
     align-items: center;

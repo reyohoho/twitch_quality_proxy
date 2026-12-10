@@ -227,4 +227,48 @@ const ok = (cond, msg, out) => assert.ok(cond, msg + '\n' + out);
     assert.strictEqual(sequenceM3U8(url, plain(1, 1)), plain(1, 1), 'kill switch passes through');
 }
 
+{ // Polling a faster quality cannot erase a boundary still in a slower quality's window.
+    const seq = createMediaSequencer();
+    const withBoundary = (first, n) => plain(first, n).replace('#EXTINF:2.000,live\nhttps://s/102.ts', '#EXT-X-DISCONTINUITY\n#EXTINF:2.000,live\nhttps://s/102.ts');
+    seq.rewrite('slow', 'primary', withBoundary(100, 4), false);
+    const fast = seq.rewrite('fast', 'primary', plain(103, 3), false);
+    ok(fast.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1\n'), 'faster quality counts the earlier boundary', fast);
+    const slow = seq.rewrite('slow', 'primary', withBoundary(101, 4), false);
+    ok(!slow.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1\n') && slow.includes('#EXT-X-DISCONTINUITY\n#EXTINF:2.000,live\nhttps://s/102.ts'), 'slower quality retains the original discontinuity and segment numbering', slow);
+    for (let first = 104; first < 1100; first++) seq.rewrite('fast', 'primary', plain(first, 4), false);
+    const advanced = seq.rewrite('fast', 'primary', plain(1100, 4), false);
+    ok(advanced.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1\n'), 'expired boundary remains counted after mapping eviction', advanced);
+}
+
+{ // Backup selection must retain the video codec, including nearest-resolution fallback.
+    const videoCodecFamily = load('videoCodecFamily', {});
+    const parseAttributes = load('parseAttributes', {});
+    const choose = load('getStreamUrlForResolution', { videoCodecFamily, parseAttributes });
+    const variant = (codec, resolution, url, fps = 60) => `#EXT-X-STREAM-INF:RESOLUTION=${resolution},FRAME-RATE=${fps},CODECS="${codec},mp4a.40.2"\nhttps://backup/${url}.m3u8\n`;
+    const target = { Resolution: '1920x1080', FrameRate: 60, Codecs: 'avc1.64002a,mp4a.40.2' };
+    assert.equal(choose('#EXTM3U\n' + variant('hvc1.1.6.L123', '1920x1080', 'hevc') + variant('avc1.64002a', '1920x1080', 'avc'), target), 'https://backup/avc.m3u8', 'same-resolution HEVC cannot replace the active AVC stream');
+    assert.equal(choose('#EXTM3U\n' + variant('av01.0.08M.08', '1920x1080', 'av1') + variant('avc1.4d401f', '1280x720', 'avc720'), target), 'https://backup/avc720.m3u8', 'closest quality also keeps a compatible codec');
+    assert.equal(choose('#EXTM3U\n' + variant('hvc1.1.6.L123', '1920x1080', 'hevc'), target), null, 'an incompatible-only backup is skipped');
+    assert.equal(choose('#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080,FRAME-RATE=60\nhttps://backup/unknown.m3u8\n', target), null, 'missing backup codec is not proof of compatibility');
+    assert.equal(choose('#EXTM3U\n' + variant('avc1.4d401f', '1280x720', 'avc720'), { ...target, Codecs: '' }), 'https://backup/avc720.m3u8', 'missing active codec keeps the existing resolution fallback');
+}
+
+{ // URI-only recovery cannot transplant fMP4 fragments under a different initialization map.
+    const globals = { console: { log() {} }, AdSignifiers: [], KnownNonAdSignifiers: [], hasAdTags: () => false,
+        TwitchAdUrlRewriteRegex: /never-match/g, AllSegmentsAreAdSegments: false, AdSegmentCache: new Map(),
+        AdSegmentURLPatterns: [], UriAttributeRegex: /URI="([^"]+)"/ };
+    const strip = load('stripAdSegments', globals);
+    const state = { NumStrippedAdSegments: 0 };
+    const live = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-MAP:URI="live-init.mp4"\n#EXTINF:2.000,live\nhttps://cdn/live.m4s\n';
+    const ads = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:200\n#EXT-X-MAP:URI="ad-init.mp4"\n#EXTINF:2.000,ad\nhttps://cdn/ad.m4s\n';
+    strip(live, false, state);
+    const rewritten = strip(ads, false, state);
+    assert(!rewritten.includes('https://cdn/live.m4s'), 'live fragment cannot be restored beneath the ad initialization map');
+    state.RecoverySegments = [{ extinf: '#EXTINF:2.000,live', url: 'https://cdn/old.m4s' }];
+    assert(!strip(ads, false, state).includes('https://cdn/old.m4s'), 'mapped input cannot reuse a cache from an earlier map');
+    const ts = { NumStrippedAdSegments: 0 };
+    strip(live.replace('#EXT-X-MAP:URI="live-init.mp4"\n', '').replace('live.m4s', 'live.ts'), false, ts);
+    assert(strip(ads.replace('#EXT-X-MAP:URI="ad-init.mp4"\n', '').replace('ad.m4s', 'ad.ts'), false, ts).includes('https://cdn/live.ts'), 'unmapped TS recovery remains available');
+}
+
 console.log('vaft self-check: ok');

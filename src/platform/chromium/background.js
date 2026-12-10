@@ -3,10 +3,12 @@
 // ============================================
 
 // @build-include ../core/constants.js
+// @build-diagnostics-background
 
 let proxyCheckInProgress = false;
 let lastCheckTime = 0;
 let currentProxyUrl = null;
+let lastAvailableProxy = null;
 let proxyStatus = 'unknown';
 let rulesActive = false;
 let extensionEnabled = true;
@@ -22,7 +24,7 @@ let russiaOnlyRefreshInProgress = false;
 // Load extension enabled state
 async function loadExtensionState() {
     try {
-        const result = await chrome.storage.local.get(['extensionEnabled', 'hideAudioOnlyEnabled', 'proxyProvider']);
+        const result = await chrome.storage.local.get(['extensionEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'lastAvailableProxy']);
         if (typeof result.extensionEnabled === 'boolean') {
             extensionEnabled = result.extensionEnabled;
         }
@@ -30,6 +32,7 @@ async function loadExtensionState() {
             hideAudioOnlyEnabled = result.hideAudioOnlyEnabled;
         }
         proxyProvider = getProxyProvider(result.proxyProvider);
+        lastAvailableProxy = PROXY_SERVERS.includes(result.lastAvailableProxy) ? result.lastAvailableProxy : null;
         console.log(`[ReYohoho] Extension enabled: ${extensionEnabled}, hideAudioOnly: ${hideAudioOnlyEnabled}, provider: ${proxyProvider.id}`);
     } catch (e) {
         console.error('[ReYohoho] Error loading extension state:', e);
@@ -95,19 +98,27 @@ function maybeRefreshRussiaOnly() {
 
 // @build-include ../core/proxy-checker.js
 
+let proxyRulesUpdate = Promise.resolve();
 async function updateProxyRules(enable, proxyUrl) {
+    const previous = proxyRulesUpdate;
+    let release;
+    proxyRulesUpdate = new Promise(resolve => { release = resolve; });
+    await previous;
+    try {
+        return await replaceProxyRules(enable, proxyUrl);
+    } finally { release(); }
+}
+
+async function replaceProxyRules(enable, proxyUrl) {
     try {
         const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
         const existingRuleIds = existingRules.map((rule) => rule.id);
 
-        if (enable && (proxyUrl || liveProvider)) {
+        if (enable && extensionEnabled && (proxyUrl || liveProvider)) {
             let authParam = "";
 
             try {
-                const cookie = await chrome.cookies.get({
-                    url: "https://twitch.tv",
-                    name: "auth-token"
-                });
+                const cookie = await getTwitchAuthCookie(chrome.cookies, chrome.permissions);
                 if (cookie && cookie.value) {
                     authParam = "&auth=" + cookie.value;
                     console.log("[ReYohoho] Auth token retrieved");
@@ -179,6 +190,7 @@ async function updateProxyRules(enable, proxyUrl) {
                 addRules: rules,
             });
             rulesActive = true;
+            proxyStatus = extensionEnabled ? 'active' : 'disabled';
             console.log(`[ReYohoho] Proxy rules enabled with ${proxyUrl} (provider=${proxyProvider.id}, live=${liveProvider && liveProvider.id}, hideAudioOnly=${hideAudioOnlyEnabled}, russiaOnlyAllowed=${russiaOnlyArr.length})`);
         } else {
             await chrome.declarativeNetRequest.updateDynamicRules({
@@ -187,20 +199,23 @@ async function updateProxyRules(enable, proxyUrl) {
             rulesActive = false;
             console.log("[ReYohoho] Proxy rules disabled");
         }
+        return true;
     } catch (error) {
+        proxyStatus = 'error';
+        lastCheckTime = 0;
         console.error("[ReYohoho] Error updating proxy rules:", error);
+        return false;
     }
 }
 
 async function checkAndUpdateProxy() {
-    if (proxyCheckInProgress) return;
-
-    // Check if extension is disabled
+    // Disabling must clear the route even while an earlier probe is still running.
     if (!extensionEnabled) {
         proxyStatus = 'disabled';
         await updateProxyRules(false, null);
         return;
     }
+    if (proxyCheckInProgress) return;
 
     // Opportunistic refresh of the russia-only channel list. Runs in background
     // (no await) and is rate-limited internally, so it never blocks proxy
@@ -215,15 +230,17 @@ async function checkAndUpdateProxy() {
     proxyCheckInProgress = true;
     lastCheckTime = now;
     proxyStatus = 'checking';
+    const previousRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
+    const attempt = recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, null, { status: 'checking' });
+    let probeResult = { failed: 0 };
 
     try {
-        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider));
+        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; });
         liveProvider = await findLiveProvider(proxyProvider, availableProxy);
 
         if (availableProxy || liveProvider) {
             currentProxyUrl = availableProxy;
             await updateProxyRules(true, availableProxy);
-            proxyStatus = 'active';
         } else {
             currentProxyUrl = null;
             proxyStatus = 'direct'; // no proxy answers: playlists go to Twitch as the page asked
@@ -233,17 +250,29 @@ async function checkAndUpdateProxy() {
         proxyStatus = 'error';
         console.error('[ReYohoho] Error in checkAndUpdateProxy:', error);
     } finally {
+        if (extensionEnabled && proxyProvider.id === 'auto' && proxyStatus === 'active' && currentProxyUrl && currentProxyUrl !== lastAvailableProxy) {
+            lastAvailableProxy = currentProxyUrl;
+            try { await chrome.storage.local.set({ lastAvailableProxy }); }
+            catch (_) { console.warn('[ReYohoho] Could not remember the available proxy'); }
+        }
+        const nextRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
+        const changed = !!previousRoute && previousRoute !== nextRoute;
+        recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: extensionEnabled ? proxyStatus : 'disabled',
+            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed,
+            changed, observe: extensionEnabled && (changed || probeResult.failed > 0) });
         proxyCheckInProgress = false;
     }
 }
 
 // Message listener
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message.type === 'diagnosticReport') return false;
     if (message.type === 'getProxyStatus') {
         sendResponse({
             proxyUrl: currentProxyUrl,
             status: extensionEnabled ? proxyStatus : 'disabled',
             rulesActive: rulesActive,
+            check: globalThis.__rteDiagnostics?.proxyCheck || null,
             extensionEnabled: extensionEnabled,
             provider: proxyProvider.id,
             live: liveProvider && liveProvider.id

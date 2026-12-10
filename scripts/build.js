@@ -88,33 +88,28 @@ function processVaftTestButton(content, vaftEnabled) {
         .replace('// @build-vaft-test-handler', handlerCode);
 }
 
-// Process @build-include directives
-function processIncludes(content, baseDir) {
-    const includeRegex = /\/\/\s*@build-include\s+(.+)/g;
-    let match;
-    
-    while ((match = includeRegex.exec(content)) !== null) {
-        const includePath = match[1].trim();
-        const fullPath = path.resolve(baseDir, includePath);
-        
-        if (fs.existsSync(fullPath)) {
-            let includeContent = readFile(fullPath);
-            // Recursively process includes
-            includeContent = processIncludes(includeContent, path.dirname(fullPath));
-            // Remove export statements for bundling
-            includeContent = removeModuleExports(includeContent);
-            content = content.replace(match[0], includeContent);
-        } else {
-            console.warn(`Warning: Include file not found: ${fullPath}`);
-        }
-    }
-    
-    return content;
-}
-
 // Prepare upstream VAFT code for injection (escape for template literal)
 function prepareVaftForInjection() {
-    return readFile(path.join(SRC_DIR, 'core', 'vaft.js'));
+    const code = readFile(path.join(SRC_DIR, 'core', 'vaft.js'));
+    const marker = 'const newBlobStr = `';
+    if (!code.includes(marker)) throw new Error('VAFT worker diagnostic injection point changed');
+    return code.replace(marker, marker + '\n                    ${window.__rteDiagnosticWorkerSource || \'\'}');
+}
+
+function diagnosticCore() {
+    return removeModuleExports(readFile(path.join(SRC_DIR, 'core', 'diagnostics.js')));
+}
+
+function buildDiagnosticPage(userscript) {
+    return diagnosticCore() + '\n' + readFile(path.join(SRC_DIR, 'core', 'diagnostics-page.js'))
+        + `\ntry { installDiagnosticHooks('main', ${userscript});\n`
+        + `globalThis.__rteDiagnostics.record('bootstrap', { version: '${PKG_VERSION}', platform: '${userscript ? 'userscript' : 'extension'}' });\n`
+        + `} catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }\n`;
+}
+
+function bundleDiagnostics(content, background) {
+    return content.replace(background ? '// @build-diagnostics-background' : '// @build-diagnostics-content',
+        diagnosticCore() + '\n' + readFile(path.join(SRC_DIR, 'core', background ? 'diagnostics-background.js' : 'diagnostics-content.js')));
 }
 
 // Escape code for embedding into a JS template literal
@@ -152,7 +147,8 @@ function buildIrcWsProxyInjector() {
 
 // Firefox's isolated content script needs the same MAIN-world bootstraps as Chromium.
 function buildMainWorldInjector(file) {
-    const code = escapeForTemplateLiteral(removeModuleExports(readFile(path.join(SRC_DIR, 'core', file))));
+    const code = escapeForTemplateLiteral(file === 'diagnostics-page.js' ? buildDiagnosticPage(false)
+        : removeModuleExports(readFile(path.join(SRC_DIR, 'core', file))));
     return `(function () {
     try {
         const script = document.createElement('script');
@@ -195,7 +191,6 @@ function buildFirefox() {
     
     // Build background.js
     let backgroundContent = readFile(path.join(SRC_DIR, 'platform', 'firefox', 'background.js'));
-    backgroundContent = processIncludes(backgroundContent, path.join(SRC_DIR, 'platform', 'firefox'));
     
     // Inline constants
     const constantsContent = readConstants();
@@ -205,7 +200,8 @@ function buildFirefox() {
     const proxyCheckerContent = readFile(path.join(SRC_DIR, 'core', 'proxy-checker.js'));
     backgroundContent = backgroundContent.replace('// @build-include ../core/proxy-checker.js', proxyCheckerContent);
     
-    writeFile(path.join(firefoxDir, 'background.js'), backgroundContent);
+    backgroundContent = bundleDiagnostics(backgroundContent, true);
+    writeFile(path.join(firefoxDir, 'background.js'), removeModuleExports(backgroundContent));
     
     // Build content.js
     let contentContent = readFile(path.join(SRC_DIR, 'content.js'));
@@ -230,12 +226,13 @@ function buildFirefox() {
     contentContent = contentContent.replace('// @build-vaft-injection', firefoxVaftInjection);
     
     // Remove module exports
+    contentContent = bundleDiagnostics(contentContent, false);
     contentContent = removeModuleExports(contentContent);
 
     // Prepend IRC WS proxy injector so it runs before Twitch's bundle.
     // Firefox MV2 can't declare a MAIN-world content script in the manifest,
     // so we inject a <script> tag at document_start instead.
-    contentContent = buildIrcWsProxyInjector() + buildMainWorldInjector('player-recovery.js')
+    contentContent = buildMainWorldInjector('diagnostics-page.js') + buildIrcWsProxyInjector() + buildMainWorldInjector('player-recovery.js')
         + buildMainWorldInjector('live-stability.js') + contentContent;
 
     writeFile(path.join(firefoxDir, 'content.js'), contentContent);
@@ -283,6 +280,7 @@ function buildChromium() {
     // Remove module exports
     backgroundContent = removeModuleExports(backgroundContent);
     
+    backgroundContent = bundleDiagnostics(backgroundContent, true);
     writeFile(path.join(chromiumDir, 'background.js'), backgroundContent);
     
     // Build VAFT as separate file for Chromium.
@@ -292,7 +290,7 @@ function buildChromium() {
     // injection from content.js) had a ~150ms window during which Twitch
     // could fetch /integrity and /gql un-hooked, causing all backup player
     // types to return ad-laden tokens (black screen on prerolls).
-    const vaftCode = readFile(path.join(SRC_DIR, 'core', 'vaft.js'));
+    const vaftCode = prepareVaftForInjection();
 
     const chromiumVaftBundle = `(function(){
 try {
@@ -304,6 +302,7 @@ ${vaftCode}
 })();`;
     writeFile(path.join(chromiumDir, 'vaft.js'), chromiumVaftBundle);
 
+    writeFile(path.join(chromiumDir, 'diagnostics-page.js'), buildDiagnosticPage(false));
     writeFile(path.join(chromiumDir, 'player-recovery.js'), readFile(path.join(SRC_DIR, 'core', 'player-recovery.js')));
     writeFile(path.join(chromiumDir, 'live-stability.js'), removeModuleExports(readFile(path.join(SRC_DIR, 'core', 'live-stability.js'))).trimEnd() + '\n');
 
@@ -338,6 +337,7 @@ ${vaftCode}
     );
     
     // Remove module exports
+    contentContent = bundleDiagnostics(contentContent, false);
     contentContent = removeModuleExports(contentContent);
     
     writeFile(path.join(chromiumDir, 'content.js'), contentContent);
@@ -372,6 +372,7 @@ function buildUserscript() {
         /^(\/\/\s*@version\s+).*$/m,
         `$1${PKG_VERSION}`
     );
+    header = header.replace('// ==/UserScript==', '// ==/UserScript==\n\n' + buildDiagnosticPage(true));
     let userscript = header;
     userscript += '\n\n';
 
@@ -421,7 +422,8 @@ function buildUserscript() {
     // Remove build includes
     mainScript = mainScript
         .replace('// @build-include core/constants.js', '')
-        .replace('// @build-include core/ui-panel.js', '');
+        .replace('// @build-include core/ui-panel.js', '')
+        .replace('// @build-diagnostics-content', readFile(path.join(SRC_DIR, 'core', 'diagnostics-content.js')));
     
     // For Userscript: use inline script injection (same as Firefox)
     const vaftForInjection = prepareVaftForInjection();

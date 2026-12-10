@@ -51,7 +51,7 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         console: { log() {}, warn() {}, error() {} }, URL: LocalURL, Blob: ScriptBlob, XMLHttpRequest: XHR,
         Request, Response, Headers, TextDecoder, ReadableStream, AbortController, AbortSignal, DOMException, Uint8Array, atob,
         setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
-        fetch: rawFetch, Worker: NativeWorker, location: { href: 'https://www.twitch.tv/channel' },
+        fetch: rawFetch, Worker: NativeWorker, __rteDiagnostics: probe.diagnostics, location: { href: 'https://www.twitch.tv/channel' },
         localStorage: { getItem: key => key === 'reyohoho_stable_live' ? String(stable) : key === 'reyohoho_enabled' ? String(enabled) : null },
         extensionEnabled: enabled, proxyRoute: '', liveRoute: '', RUSSIA_ONLY_CHANNELS: [],
         getAuthToken: () => '', getHideAudioOnly: () => false
@@ -117,6 +117,10 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         addEventListener() {}, postMessage() {}
     });
     workerCtx.self = workerCtx;
+    workerCtx.importScripts = url => {
+        assert(blobs.has(url), 'only local fixture blobs can be imported');
+        vm.runInContext(blobs.get(url), workerCtx);
+    };
     vm.runInContext(worker.source, workerCtx);
     assert.strictEqual(workerCtx.originalRan, true, 'original Twitch worker runs');
     assert.strictEqual(workerCtx.strictKept, probe.strict, 'original worker directive prologue stays active');
@@ -145,6 +149,9 @@ const watchdog = setTimeout(() => { console.error('Unfinished worker selfcheck')
         }
     }
     await check(false, true, false, false);
+    for (const diagnostics of [{}, { record: 1 }, { record() { throw Error('foreign telemetry hook'); } }]) {
+        await check(false, true, false, true, { source: '"use strict";', strict: true, diagnostics });
+    }
     for (const probe of [
         { source: '// heading\n"use strict"\n', strict: true },
         { source: '"use strict" /* comment\n */ !function () {}();', strict: true },

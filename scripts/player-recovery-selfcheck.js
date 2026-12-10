@@ -35,7 +35,7 @@ class Events {
 }
 function harness(options = {}) {
     let now = 1700000000000, timerId = 0, root, offline = false;
-    const timers = new Map(), reloads = [], messages = [], warnings = [];
+    const timers = new Map(), reloads = [], messages = [], warnings = [], diagnosticEvents = [];
     const rte = { vod: null, busy: false };
     const container = {
         querySelector(selector) {
@@ -46,7 +46,7 @@ function harness(options = {}) {
     };
     const saved = new Map(Object.entries({ reyohoho_stall_verbose: 'false', reyohoho_stable_live: 'true', ...options.settings }));
     const video = Object.assign(new Events(), {
-        currentTime: 100, paused: false, ended: false, readyState: 2, muted: false,
+        currentTime: 100, paused: false, ended: false, readyState: 2, muted: false, videoWidth: 1920, videoHeight: 1080,
         volume: 0.7, isConnected: true, tagName: 'VIDEO', end: 100.5, bufferCount: 1,
         seekable: { length: 0 }, closest: () => container
     });
@@ -97,6 +97,7 @@ function harness(options = {}) {
         return id;
     };
     const ctx = vm.createContext({
+        __rteDiagnostics: { record(type, data) { diagnosticEvents.push({ type, data }); } },
         console: { log() {}, warn: (...args) => warnings.push(args) }, document, localStorage,
         getComputedStyle: element => ({ visibility: element.visibility || 'visible' }),
         navigator: { onLine: true },
@@ -154,11 +155,81 @@ function harness(options = {}) {
         ctx.monitorPlayerBuffering();
     }
     return {
-        ctx, video, player, state, saved, reloads, timers, messages, advance, normally, attachVaft, rte, rewind,
+        ctx, video, player, state, saved, reloads, timers, messages, advance, normally, attachVaft, rte, rewind, diagnosticEvents,
         offline(value) { offline = value; },
         root(value) { root = value; }, makeRoot,
         now: () => now
     };
+}
+
+// A reload is an attempt, not evidence of successful playback.
+{
+    const h = harness(); h.normally();
+    let frames = 100;
+    h.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames });
+    h.ctx.__reyohohoPlayerRecovery.noteReload('vaft');
+    h.video.emit('playing'); h.advance(1000);
+    assert(!h.diagnosticEvents.some(e => e.type === 'recovery.progress'), 'playing event without progress proves nothing');
+    h.video.currentTime = 0; h.advance(1000);
+    h.video.currentTime = 1; h.advance(1000);
+    h.video.currentTime = 2; h.advance(1000);
+    assert(!h.diagnosticEvents.some(e => e.type === 'recovery.progress'), 'time alone cannot prove video progress when frame counters are present');
+    for (let i = 0; i < 2; i++) { frames++; h.normally(1); }
+    const progress = h.diagnosticEvents.filter(e => e.type === 'recovery.progress');
+    assert.strictEqual(progress.length, 1);
+    assert.strictEqual(progress[0].data.attempt, 1);
+    assert.strictEqual(progress[0].data.source, 'vaft');
+    h.normally(3);
+    assert.strictEqual(h.diagnosticEvents.filter(e => e.type === 'recovery.progress').length, 1, 'completion is emitted once');
+}
+for (const stop of ['navigation', 'disabled', 'rewind', 'pause', 'timeout', 'superseded']) {
+    const h = harness(); h.normally(); h.video.end = h.video.currentTime + 100;
+    h.ctx.__reyohohoPlayerRecovery.noteReload('watchdog');
+    if (stop === 'navigation') h.ctx.location.pathname = '/different';
+    if (stop === 'disabled') h.saved.set('reyohoho_enabled', 'false');
+    if (stop === 'rewind') h.rewind();
+    if (stop === 'pause') { h.advance(3000); h.video.paused = true; h.video.emit('pause'); }
+    if (stop === 'superseded') h.ctx.__reyohohoPlayerRecovery.noteReload('vaft');
+    h.advance(stop === 'timeout' ? 46000 : 1000);
+    assert(!h.diagnosticEvents.some(e => e.type === 'recovery.progress'), stop + ' cannot masquerade as recovered');
+    const unconfirmed = h.diagnosticEvents.find(e => e.type === 'recovery.unconfirmed');
+    assert(unconfirmed, stop + ' ends the observation explicitly');
+    assert.strictEqual(unconfirmed.data.attempt, 1);
+}
+
+// A native player reload clears stale pause intent before its teardown pause.
+{
+    const h = harness(); h.attachVaft(); h.normally();
+    h.player.pause();
+    h.ctx.__reyohohoPlayerRecovery.noteReload('vaft');
+    h.advance(1000);
+    assert(!h.diagnosticEvents.some(e => e.type === 'recovery.unconfirmed'), 'a reload cannot be cancelled by pre-reload pause intent');
+    h.player.play(); h.normally(2);
+    assert(h.diagnosticEvents.some(e => e.type === 'recovery.progress'), 'the actual reload result remains observable');
+    h.advance(3000); h.player.pause();
+    h.ctx.__reyohohoPlayerRecovery.noteReload('vaft');
+    h.advance(3000); h.player.pause(); h.advance(1000);
+    assert(h.diagnosticEvents.some(e => e.type === 'recovery.unconfirmed' && e.data.reason === 'external-control'), 'a new user pause after the teardown grace still cancels observation');
+}
+
+// Audio-only playback has a valid clock but never produces video frames.
+{
+    const h = harness(); h.normally();
+    h.video.videoWidth = h.video.videoHeight = 0;
+    h.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 0 });
+    h.ctx.__reyohohoPlayerRecovery.noteReload('watchdog');
+    h.normally(3);
+    assert(h.diagnosticEvents.some(e => e.type === 'recovery.progress'), 'audio-only recovery does not require video frames');
+}
+
+// Optional diagnostic APIs cannot block native recovery.
+{
+    const h = harness(); h.normally();
+    h.video.getVideoPlaybackQuality = () => { throw new Error('foreign frame-counter hook'); };
+    h.advance(10000);
+    assert.strictEqual(h.reloads.length, 1);
+    h.normally(2);
+    assert(h.diagnosticEvents.some(e => e.type === 'recovery.progress'));
 }
 
 // One shared installer; recovery is active only with master AND (VAFT OR Stable Live).
@@ -201,6 +272,26 @@ for (const lookup of ['named', 'legacy', 'structural', 'container-current']) {
     h.advance(18000); assert.strictEqual(h.reloads.length, 0, 'startup grace');
     h.advance(1000); assert.strictEqual(h.reloads.length, 1);
     h.advance(70000); assert.strictEqual(h.reloads.length, 1, 'at most one never-started recovery');
+}
+for (const code of [2, 3, 4]) {
+    const h = harness(); h.normally();
+    h.video.end = h.video.currentTime + 5;
+    h.video.error = { code, message: 'fixture media failure' };
+    h.video.paused = true; h.video.emit('pause');
+    h.advance(9000);
+    assert.strictEqual(h.reloads.length, 1, 'fatal media error can recover despite stale buffer and automatic pause');
+}
+{
+    const h = harness(); h.normally(); h.player.pause();
+    h.video.error = { code: 4 }; h.video.end = h.video.currentTime + 5;
+    h.advance(60000);
+    assert.strictEqual(h.reloads.length, 0, 'media errors do not override an existing user pause');
+}
+{
+    const h = harness(); h.normally();
+    h.video.error = { code: 1 }; h.video.end = h.video.currentTime + 5;
+    h.advance(60000);
+    assert.strictEqual(h.reloads.length, 0, 'aborted media is not a fatal buffer override');
 }
 for (const guard of ['pause', 'hidden', 'offline', 'network', 'buffer', 'vod', 'ended', 'disabled', 'missing', 'disconnected']) {
     const h = harness(); h.normally();
@@ -549,6 +640,7 @@ async function checkSettingsMirrors() {
             extensionEnabled: true, vaftEnabled: true, stableLiveEnabled: true,
             ircProxyEnabled: true, hideAudioOnlyEnabled: true
         }) },
+        diagnostics: { async flush() {} },
         location: { reload: () => reloads.push(new Map(saved)) },
         getProxyProvider: () => ({ id: 'auto' }), injectVAFT() {},
         proxyProviderId: 'auto', panelCompact: false, extensionEnabled: true,

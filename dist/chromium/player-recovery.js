@@ -45,8 +45,16 @@
                 && (!last || Date.now() - last >= COOLDOWN_MS);
         },
         noteReload(source) {
+            try {
+                if (pendingRecovery) finishRecovery('unconfirmed', 'superseded');
+                const video = context().video;
+                pendingRecovery = { source, attempt: ++recoveryAttempt, at: Date.now(), channel: channelKey(), video,
+                    time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0 };
+                window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload });
+            } catch (_) { pendingRecovery = null; }
             this.lastReloadAt = Date.now();
             this.ignorePauseUntil = this.lastReloadAt + 2000;
+            userPauseIntent = false;
             frozenSince = 0;
             lastTime = -1;
             if (source === 'watchdog') this.lastWatchdogReloadAt = this.lastReloadAt;
@@ -95,6 +103,39 @@
     let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
     let recoveryTimes = [], everPlayed = false, lastChannel = null;
     let neverStartedRecoveries = 0, channelUnavailable = false;
+    let pendingRecovery = null, recoveryAttempt = 0;
+    function finishRecovery(outcome, reason) {
+        const pending = pendingRecovery;
+        pendingRecovery = null;
+        try {
+            window.__rteDiagnostics?.record('recovery.' + outcome, {
+                source: pending.source, attempt: pending.attempt, ms: Date.now() - pending.at, reason
+            });
+        } catch (_) {}
+    }
+    function totalFrames(video) {
+        try { return video?.getVideoPlaybackQuality?.().totalVideoFrames; } catch (_) { return undefined; }
+    }
+    function observeRecovery(video, blocked) {
+        const pending = pendingRecovery;
+        if (!pending) return;
+        if (pending.channel !== channelKey()) { finishRecovery('unconfirmed', 'navigation'); return; }
+        if (!enabled()) { finishRecovery('unconfirmed', 'disabled'); return; }
+        if (blocked || (video && isUserPaused(video))) { finishRecovery('unconfirmed', 'external-control'); return; }
+        if (!video) {
+            if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
+            return;
+        }
+        const frames = totalFrames(video);
+        const hasFrames = video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(frames) && Number.isFinite(pending.frames);
+        const progressing = video === pending.video && video.currentTime - pending.time > 0.05
+            && (!hasFrames || frames > pending.frames)
+            && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2;
+        pending.ticks = progressing ? pending.ticks + 1 : 0;
+        pending.video = video; pending.time = video.currentTime; pending.frames = frames;
+        if (pending.ticks >= 2) finishRecovery('progress', 'primary-video-advancing');
+        else if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
+    }
     function noteExternalReset() {
         // One grace period per failed start; repeated loadstart events are not progress.
         if (externalResetPending) return;
@@ -145,6 +186,7 @@
     function onPause() {
         const ownPause = recovery.isProgrammaticPause(observedVideo);
         const vaftPause = recovery.vaft?.state.weJustPaused;
+        if (observedVideo?.error?.code >= 2) return;
         if (!ownPause && (!vaftPause || Date.now() - vaftPause > 2000)) userPauseIntent = true;
     }
     function onPlay() { userPauseIntent = false; }
@@ -275,9 +317,14 @@
 
     setInterval(() => {
         try {
-            if (!enabled()) { frozenSince = 0; return; }
+            if (!enabled()) {
+                frozenSince = 0;
+                if (pendingRecovery) finishRecovery('unconfirmed', 'disabled');
+                return;
+            }
             const now = Date.now(), c = context();
             if (!c.player || !c.video || c.ps.state?.props?.content?.type !== 'live') {
+                observeRecovery(null, false);
                 lastTime = -1;
                 frozenSince = 0;
                 return;
@@ -299,6 +346,7 @@
             }
             const video = c.video, time = video.currentTime;
             const externalBlocked = externalRecoveryBlocked(video);
+            observeRecovery(video, rteSuspended);
             if (rteSuspended) return;
             const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && time - lastTime > 0.05;
@@ -322,7 +370,8 @@
                 frozenSince = 0;
                 return;
             }
-            if (isUserPaused(video) || document.hidden || navigator.onLine === false || ahead >= 1.5) {
+            const mediaFailed = video.error?.code >= 2;
+            if (isUserPaused(video) || document.hidden || navigator.onLine === false || (!mediaFailed && ahead >= 1.5)) {
                 frozenSince = 0;
                 return;
             }

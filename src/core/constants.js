@@ -31,6 +31,8 @@ const PROXY_PROVIDERS = [
     // TTV LOL API: the query is percent-encoded into the path, a plain one gets HTTP 500.
     { id: 'perfprod-as', label: 'PerfProd AS', live: 'https://lb-as.cdn-perfprod.com/playlist/{channel}.m3u8%3Fplatform%3Dweb%26allow_source%3Dtrue%26allow_audio_only%3Dtrue%26fast_bread%3Dtrue' }
 ];
+const DIAGNOSTICS_ENDPOINTS = Array.from({ length: 7 }, (_, i) => `https://rtp-anal${i + 1}.rte.net.ru/api/diagnostics/reports`);
+
 const PROVIDER_CHECK_CHANNEL = 'lofigirl'; // live 24/7, so a probe always has a playlist to return
 const PROVIDER_CHECK_TIMEOUT = 8000;
 
@@ -39,8 +41,9 @@ function getProxyProvider(id) {
 }
 
 // ReYohoho servers to try, the picked one first.
-function proxyServersFor(provider) {
-    return provider && provider.base ? [provider.base, ...PROXY_SERVERS.filter((s) => s !== provider.base)] : PROXY_SERVERS;
+function proxyServersFor(provider, lastAvailableProxy) {
+    const preferred = provider?.base || (provider?.id === 'auto' && PROXY_SERVERS.includes(lastAvailableProxy) ? lastAvailableProxy : null);
+    return preferred ? [preferred, ...PROXY_SERVERS.filter(s => s !== preferred)] : PROXY_SERVERS;
 }
 
 // Best variant of a master playlist as Twitch names it ("1440p60", "1080p"), or null.
@@ -61,13 +64,16 @@ function maxQualityOf(master) {
 // even when the origin is dead). The user's token goes to ReYohoho servers
 // only (in a header, out of URLs and logs), as playback sends it there.
 // Resolves { ok, ms, country, quality } or { ok: false, code }.
-async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '') {
+async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '', signal) {
     const url = provider.live
         ? provider.live.replace('{channel}', channel)
         : provider.base + 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true';
     const headers = authToken && provider.base ? { 'X-Auth-Token': authToken } : {};
     const started = Date.now();
     const ctrl = new AbortController();
+    const cancel = () => ctrl.abort(signal.reason);
+    if (signal?.aborted) return { ok: false, code: 'cancelled' };
+    signal?.addEventListener('abort', cancel, { once: true });
     const tid = setTimeout(() => ctrl.abort(), PROVIDER_CHECK_TIMEOUT);
     // Firefox MV2 content scripts get a NetworkError for hosts outside the manifest
     // permissions (even with CORS *); content.fetch sends it as the page, like Chrome.
@@ -81,9 +87,10 @@ async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, au
         const m = text.match(/USER-COUNTRY(?:",VALUE=|=)"([A-Z]{2})"/);
         return { ok: true, ms: Date.now() - started, country: m ? m[1] : null, quality: maxQualityOf(text) };
     } catch (e) {
-        return { ok: false, code: 0 };
+        return { ok: false, code: signal?.aborted ? 'cancelled' : 0 };
     } finally {
         clearTimeout(tid);
+        signal?.removeEventListener('abort', cancel);
     }
 }
 

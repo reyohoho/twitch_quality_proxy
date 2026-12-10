@@ -138,6 +138,9 @@ function createStableLiveFetch(realFetch) {
             function finish(winner, error) {
                 if (settled) return;
                 settled = true;
+                if (hedgeStarted || error) {
+                    try { globalThis.__rteDiagnostics?.record('stable.segment', { url: request.url, hedgeStarted, wonByHedge: !!winner?.hedge, error: error?.name }); } catch (_) {}
+                }
                 clearTimeout(deadline);
                 request.signal.removeEventListener('abort', onAbort);
                 buffering--;
@@ -242,7 +245,7 @@ function createStableLiveFetch(realFetch) {
 }
 
 // Insert after the directive prologue, otherwise an original "use strict" stops being a directive.
-function createWorkerScriptBlob(source, prefix) {
+function createWorkerScriptURL(source, prefix) {
     const trivia = /^(?:\s|\/\/[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/;
     let end = source.startsWith('#!') ? (source.indexOf('\n') + 1 || source.length) : 0;
     while (true) {
@@ -257,7 +260,14 @@ function createWorkerScriptBlob(source, prefix) {
             && !/^(?:[([.`*/%<>=&|^,?:]|\+(?!\+)|-(?!-)|in\b|instanceof\b)/.test(source.slice(next)))) end = after;
         else break;
     }
-    return new Blob([source.slice(0, end), '\n;\n', prefix, source.slice(end)], { type: 'application/javascript' });
+    const sourceUrl = URL.createObjectURL(new Blob([source.slice(0, end), '\n;\n', prefix, source.slice(end)], { type: 'application/javascript' }));
+    let url;
+    const revoke = () => { URL.revokeObjectURL(sourceUrl); if (url) URL.revokeObjectURL(url); };
+    try {
+        // AdGuard Extra extracts the first single-quoted string as an importScripts URL.
+        url = URL.createObjectURL(new Blob([`importScripts('${sourceUrl}');`], { type: 'application/javascript' }));
+        return { url, revoke };
+    } catch (error) { revoke(); throw error; }
 }
 
 (function installStableLive() {
@@ -270,10 +280,10 @@ function createWorkerScriptBlob(source, prefix) {
     window.fetch = createStableLiveFetch(window.fetch.bind(window));
     const OriginalWorker = window.Worker;
     if (!OriginalWorker) return;
-    const prefix = `/* reyohoho-stable-live-worker */\nif (!self.__reyohohoStableLive) {\nself.__reyohohoStableLive = true;\nself.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self));\n}\n`;
+    const prefix = (window.__rteDiagnosticWorkerSource || '') + `/* reyohoho-stable-live-worker */\nif (!self.__reyohohoStableLive) {\nself.__reyohohoStableLive = true;\nself.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self));\n}\n`;
     class StableWorker extends OriginalWorker {
         constructor(url, options) {
-            let blobUrl;
+            let patched;
             try {
                 const parsed = new URL(url, location.href);
                 if (parsed.protocol === 'blob:' && /^https:\/\/(?:[^/]+\.)?twitch\.tv$/.test(parsed.origin)
@@ -282,19 +292,23 @@ function createWorkerScriptBlob(source, prefix) {
                     xhr.open('GET', parsed.href, false);
                     xhr.send();
                     if (xhr.responseText && !xhr.responseText.includes('/* reyohoho-stable-live-worker */')) {
-                        blobUrl = URL.createObjectURL(createWorkerScriptBlob(xhr.responseText, prefix));
+                        patched = createWorkerScriptURL(xhr.responseText, prefix);
                     }
                 }
             } catch (_) { /* Leave an unreadable worker untouched. */ }
-            try { super(blobUrl || url, options); }
+            try { super(patched?.url || url, options); }
             catch (error) {
-                if (!blobUrl) throw error;
-                URL.revokeObjectURL(blobUrl);
+                if (!patched) throw error;
+                patched.revoke();
                 super(url, options);
                 return;
             }
-            if (blobUrl) {
-                const revoke = () => URL.revokeObjectURL(blobUrl);
+            if (patched) {
+                try {
+                    this.__rteWorkerHooks = { ...this.__rteWorkerHooks, stable: 'injected' };
+                    window.__rteDiagnostics?.record('worker.hook', { workerId: this.__rteWorkerId, mode: 'stable', action: 'injected' });
+                } catch (_) {}
+                const revoke = patched.revoke;
                 this.addEventListener('message', revoke, { once: true });
                 this.addEventListener('error', revoke, { once: true });
                 const terminate = this.terminate;

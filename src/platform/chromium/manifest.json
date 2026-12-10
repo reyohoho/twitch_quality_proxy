@@ -8,7 +8,8 @@
     "webNavigation",
     "webRequest",
     "cookies",
-    "storage"
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "https://*.twitch.tv/*",
@@ -27,7 +28,9 @@
         "https://twitch.tv/*",
         "https://dashboard.twitch.tv/*"
       ],
-      "js": ["irc-ws-proxy.js"],
+      "js": [
+        "diagnostics-page.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
@@ -37,7 +40,9 @@
         "https://twitch.tv/*",
         "https://dashboard.twitch.tv/*"
       ],
-      "js": ["player-recovery.js", "live-stability.js"],
+      "js": [
+        "irc-ws-proxy.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
@@ -47,7 +52,10 @@
         "https://twitch.tv/*",
         "https://dashboard.twitch.tv/*"
       ],
-      "js": ["vaft.js"],
+      "js": [
+        "player-recovery.js",
+        "live-stability.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
@@ -57,15 +65,36 @@
         "https://twitch.tv/*",
         "https://dashboard.twitch.tv/*"
       ],
-      "js": ["content.js"],
-      "css": ["styles.css"],
+      "js": [
+        "vaft.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.twitch.tv/*",
+        "https://twitch.tv/*",
+        "https://dashboard.twitch.tv/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
       "run_at": "document_start"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["vaft.js", "static/tubernet.png"],
-      "matches": ["https://*.twitch.tv/*"]
+      "resources": [
+        "vaft.js",
+        "static/tubernet.png"
+      ],
+      "matches": [
+        "https://*.twitch.tv/*"
+      ]
     }
   ]
 }
