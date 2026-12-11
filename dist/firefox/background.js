@@ -8,7 +8,7 @@ const api = typeof browser !== 'undefined' ? browser : chrome;
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.11';
+const VERSION = '2.8.12';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",

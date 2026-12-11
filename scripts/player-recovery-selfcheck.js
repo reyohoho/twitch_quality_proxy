@@ -312,11 +312,69 @@ for (const guard of ['pause', 'hidden', 'offline', 'network', 'buffer', 'vod', '
         assert.strictEqual(h.reloads.length, 1, 'user play clears pause intent');
     }
 }
+// All reload initiators share cooldown and backoff until playback actually advances.
+{
+    const h = harness(); h.attachVaft(); h.normally();
+    h.video.end = h.video.currentTime + 100;
+    h.video.muted = true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        h.ctx.doTwitchPlayerTask(false, true, 'early');
+        assert.strictEqual(h.reloads.length, attempt + 1);
+        for (const source of ['vaft', 'watchdog', 'worker']) {
+            assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload(source), false, source + ' shares the last reload timestamp');
+        }
+        h.ctx.doTwitchPlayerTask(false, true, 'early');
+        assert.strictEqual(h.reloads.length, attempt + 1, 'VAFT cannot immediately restart itself');
+        if (attempt < 2) h.advance(15000);
+    }
+    h.advance(59000);
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), false, 'three unsuccessful attempts wait a minute');
+    h.advance(1000);
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), true, 'backoff still permits later recovery');
+    h.ctx.doTwitchPlayerTask(false, true, 'early');
+    h.normally(25);
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), true, 'confirmed playback clears the longer backoff');
+}
+for (const outcome of ['clock-only', 'seeking', 'frames', 'audio-only', 'missing-frame-counter', 'late-progress']) {
+    const h = harness(); h.normally(); h.video.end = h.video.currentTime + 100;
+    let frames = 100;
+    h.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames });
+    const controller = h.ctx.__reyohohoPlayerRecovery;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        controller.noteReload('vaft');
+        h.advance(15000);
+    }
+    if (outcome === 'late-progress') h.advance(31000);
+    if (outcome === 'audio-only') h.video.videoWidth = h.video.videoHeight = 0;
+    if (outcome === 'missing-frame-counter') h.video.getVideoPlaybackQuality = () => { throw Error('unavailable'); };
+    if (outcome === 'seeking') h.video.seeking = true;
+    for (let i = 0; i < 3; i++) {
+        if (outcome !== 'clock-only') frames++;
+        h.normally(1);
+    }
+    assert.strictEqual(controller.canReload('vaft'), !['clock-only', 'seeking'].includes(outcome), outcome + ' resets backoff only on actual playback');
+}
+{
+    const h = harness({ onReload({ video }) {
+        video.currentTime = 0; video.end = 0; video.bufferCount = 0; video.readyState = 0;
+        video.emit('loadstart');
+    } });
+    h.normally(); h.video.end = h.video.currentTime; h.video.bufferCount = 0; h.video.readyState = 0;
+    h.advance(60 * 60 * 1000);
+    assert(h.reloads.length <= 18, 'an unavailable previously-playing stream cannot restart 72 times per hour');
+    assert(h.reloads.length > 6, 'backoff retries rather than permanently disabling recovery');
+    assert(h.reloads.at(-1).time - h.reloads.at(-2).time >= 300000, 'consecutive failures reach a five-minute retry interval');
+    assert(!h.diagnosticEvents.some(e => e.type === 'recovery.progress'), 'source resets do not count as playback');
+    h.video.emit('loadstart'); h.advance(20000);
+    assert.strictEqual(h.ctx.__reyohohoPlayerRecovery.canReload('vaft'), false, 'repeated source resets do not clear backoff');
+    h.ctx.location.pathname = '/new-channel'; h.advance(19000);
+    assert.strictEqual(h.reloads.at(-1).time, h.now(), 'navigation grants a fresh recovery attempt');
+}
 {
     const h = harness(); h.normally(40);
     assert.strictEqual(h.reloads.length, 0, 'thin healthy live-edge buffer is not a stall');
     h.advance(140000);
-    assert.strictEqual(h.reloads.length, 6, 'six recoveries per five minutes');
+    assert.strictEqual(h.reloads.length, 4, 'consecutive unsuccessful recoveries are slowed by backoff');
 }
 {
     const h = harness({ idle: true });

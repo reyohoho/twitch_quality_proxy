@@ -33,16 +33,16 @@
     const COOLDOWN_MS = 15000;
     const recovery = window.__reyohohoPlayerRecovery = {
         lastReloadAt: 0,
-        lastWatchdogReloadAt: 0,
         ignorePauseUntil: 0,
         vaft: null,
         isProgrammaticPause(video) {
             return Date.now() < this.ignorePauseUntil || isRteRestarting(video);
         },
-        canReload(source) {
-            const last = source === 'vaft' ? this.lastWatchdogReloadAt : this.lastReloadAt;
+        canReload() {
+            const cooldown = consecutiveRecoveries < 3 ? COOLDOWN_MS
+                : Math.min(300000, 60000 * 2 ** Math.min(consecutiveRecoveries - 3, 3));
             return enabled() && !externalRecoveryBlocked(context().video)
-                && (!last || Date.now() - last >= COOLDOWN_MS);
+                && (!this.lastReloadAt || Date.now() - this.lastReloadAt >= cooldown);
         },
         noteReload(source) {
             try {
@@ -53,11 +53,12 @@
                 window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload });
             } catch (_) { pendingRecovery = null; }
             this.lastReloadAt = Date.now();
+            consecutiveRecoveries++;
+            progressTicks = 0;
             this.ignorePauseUntil = this.lastReloadAt + 2000;
             userPauseIntent = false;
             frozenSince = 0;
             lastTime = -1;
-            if (source === 'watchdog') this.lastWatchdogReloadAt = this.lastReloadAt;
             const state = this.vaft?.state;
             if (state) {
                 state.lastReloadAt = this.lastReloadAt;
@@ -100,8 +101,10 @@
 
     let observedVideo = null, observedPlayer = null, userPauseIntent = false;
     let externalUntil = 0, externalResetPending = false, rteSuspended = false, rteBusySince = 0;
-    let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
+    let lastTime = -1, lastFrames, progressTicks = 0, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
     let recoveryTimes = [], everPlayed = false, lastChannel = null;
+    // Source resets are not recovery; only playback progress or navigation clears retry backoff.
+    let consecutiveRecoveries = 0;
     let neverStartedRecoveries = 0, channelUnavailable = false;
     let pendingRecovery = null, recoveryAttempt = 0;
     function finishRecovery(outcome, reason) {
@@ -332,6 +335,8 @@
             const channel = channelKey();
             if (channel !== lastChannel) {
                 if (lastChannel !== null) {
+                    consecutiveRecoveries = 0;
+                    recoveryTimes = [];
                     externalUntil = 0;
                     externalResetPending = false;
                     rteSuspended = false;
@@ -350,7 +355,13 @@
             if (rteSuspended) return;
             const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && time - lastTime > 0.05;
-            lastTime = time;
+            const frames = totalFrames(video);
+            const hasFrames = video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(frames) && Number.isFinite(lastFrames);
+            const progressing = advancing && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2
+                && (!hasFrames || frames > lastFrames);
+            progressTicks = progressing ? progressTicks + 1 : 0;
+            if (progressTicks >= 2) consecutiveRecoveries = 0;
+            lastTime = time; lastFrames = frames;
             if (advancing || video.ended) {
                 if (advancing) {
                     externalResetPending = false;

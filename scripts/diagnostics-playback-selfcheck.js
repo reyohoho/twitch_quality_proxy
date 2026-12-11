@@ -140,6 +140,30 @@ function count(f, type) { return f.events.filter(e => e.type === type).length; }
     for (let i = 0; i < 3; i++) { unknownFrames.video.currentTime++; unknownFrames.tick(); }
     assert.equal(count(unknownFrames, 'diagnostics.observation-error'), 0, 'optional frame-counter failures cannot stop video sampling');
     assert.equal(unknownFrames.events.find(e => e.type === 'proxy.playback')?.data.outcome, 'progress', 'unavailable frame counters fall back to observed time progress');
+    for (const kind of ['buffered', 'seekable']) {
+        const ranges = fixture();
+        let reads = 0;
+        Object.defineProperty(ranges.video, kind, { get() {
+            const present = ++reads === 1;
+            return { length: present ? 1 : 0, start: () => 0, end(index) {
+                assert(present && index === 0, 'a later empty TimeRanges snapshot cannot supply an index');
+                return 15;
+            } };
+        } });
+        ranges.tick();
+        assert.equal(count(ranges, 'diagnostics.observation-error'), 0, kind + ' is captured once during a source reset');
+        assert.equal(reads, 1, kind + ' must use one TimeRanges snapshot');
+        const sample = ranges.events.find(e => e.type === 'video.sample').data;
+        assert.equal(sample[kind === 'buffered' ? 'ahead' : 'liveDelay'], 5);
+    }
+    for (const kind of ['buffered', 'seekable']) {
+        const unavailable = fixture();
+        unavailable.video[kind] = { length: 1, start() { throw Error('transient range'); }, end() { throw Error('transient range'); } };
+        unavailable.tick();
+        assert.equal(count(unavailable, 'diagnostics.observation-error'), 0, kind + ' failure cannot stop video diagnostics');
+        const sample = unavailable.events.find(e => e.type === 'video.sample').data;
+        assert.equal(sample[kind === 'buffered' ? 'ahead' : 'liveDelay'], kind === 'buffered' ? 0 : null);
+    }
     const navigation = fixture(); navigation.proxyCheck(); navigation.ctx.location.pathname = '/other'; navigation.tick();
     assert.equal(navigation.events.find(e => e.type === 'proxy.playback').data.reason, 'navigation');
     for (const check of [null, { status: 'checking' }, { status: 'disabled', observe: false }, { status: 'active', observe: false }]) {

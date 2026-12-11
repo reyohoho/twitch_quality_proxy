@@ -372,13 +372,19 @@ function installDiagnosticHooks(source, network) {
     }, true);
     function snapshot(video) {
         if (!video) return null;
-        let ahead = 0;
-        for (let i = 0; i < video.buffered.length; i++) {
-            if (video.buffered.start(i) <= video.currentTime && video.currentTime <= video.buffered.end(i)) ahead = video.buffered.end(i) - video.currentTime;
-        }
+        let ahead = 0, edge = null;
+        try {
+            const buffered = video.buffered;
+            for (let i = 0; i < buffered.length; i++) {
+                if (buffered.start(i) <= video.currentTime && video.currentTime <= buffered.end(i)) ahead = buffered.end(i) - video.currentTime;
+            }
+        } catch (_) {}
         let quality;
         try { quality = video.getVideoPlaybackQuality?.(); } catch (_) {}
-        const edge = video.seekable.length ? video.seekable.end(video.seekable.length - 1) : null;
+        try {
+            const seekable = video.seekable;
+            if (seekable.length) edge = seekable.end(seekable.length - 1);
+        } catch (_) {}
         const recovery = window.__reyohohoPlayerRecovery;
         return { time: video.currentTime, ahead, readyState: video.readyState, networkState: video.networkState,
             paused: video.paused, seeking: video.seeking, ended: video.ended, muted: video.muted, rate: video.playbackRate,
@@ -450,5 +456,5 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.12', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }

@@ -375,13 +375,19 @@ function installDiagnosticHooks(source, network) {
     }, true);
     function snapshot(video) {
         if (!video) return null;
-        let ahead = 0;
-        for (let i = 0; i < video.buffered.length; i++) {
-            if (video.buffered.start(i) <= video.currentTime && video.currentTime <= video.buffered.end(i)) ahead = video.buffered.end(i) - video.currentTime;
-        }
+        let ahead = 0, edge = null;
+        try {
+            const buffered = video.buffered;
+            for (let i = 0; i < buffered.length; i++) {
+                if (buffered.start(i) <= video.currentTime && video.currentTime <= buffered.end(i)) ahead = buffered.end(i) - video.currentTime;
+            }
+        } catch (_) {}
         let quality;
         try { quality = video.getVideoPlaybackQuality?.(); } catch (_) {}
-        const edge = video.seekable.length ? video.seekable.end(video.seekable.length - 1) : null;
+        try {
+            const seekable = video.seekable;
+            if (seekable.length) edge = seekable.end(seekable.length - 1);
+        } catch (_) {}
         const recovery = window.__reyohohoPlayerRecovery;
         return { time: video.currentTime, ahead, readyState: video.readyState, networkState: video.networkState,
             paused: video.paused, seeking: video.seeking, ended: video.ended, muted: video.muted, rate: video.playbackRate,
@@ -453,7 +459,7 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.12', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
 `;
         (document.head || document.documentElement).appendChild(script);
@@ -675,16 +681,16 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: '
     const COOLDOWN_MS = 15000;
     const recovery = window.__reyohohoPlayerRecovery = {
         lastReloadAt: 0,
-        lastWatchdogReloadAt: 0,
         ignorePauseUntil: 0,
         vaft: null,
         isProgrammaticPause(video) {
             return Date.now() < this.ignorePauseUntil || isRteRestarting(video);
         },
-        canReload(source) {
-            const last = source === 'vaft' ? this.lastWatchdogReloadAt : this.lastReloadAt;
+        canReload() {
+            const cooldown = consecutiveRecoveries < 3 ? COOLDOWN_MS
+                : Math.min(300000, 60000 * 2 ** Math.min(consecutiveRecoveries - 3, 3));
             return enabled() && !externalRecoveryBlocked(context().video)
-                && (!last || Date.now() - last >= COOLDOWN_MS);
+                && (!this.lastReloadAt || Date.now() - this.lastReloadAt >= cooldown);
         },
         noteReload(source) {
             try {
@@ -695,11 +701,12 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: '
                 window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload });
             } catch (_) { pendingRecovery = null; }
             this.lastReloadAt = Date.now();
+            consecutiveRecoveries++;
+            progressTicks = 0;
             this.ignorePauseUntil = this.lastReloadAt + 2000;
             userPauseIntent = false;
             frozenSince = 0;
             lastTime = -1;
-            if (source === 'watchdog') this.lastWatchdogReloadAt = this.lastReloadAt;
             const state = this.vaft?.state;
             if (state) {
                 state.lastReloadAt = this.lastReloadAt;
@@ -742,8 +749,10 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: '
 
     let observedVideo = null, observedPlayer = null, userPauseIntent = false;
     let externalUntil = 0, externalResetPending = false, rteSuspended = false, rteBusySince = 0;
-    let lastTime = -1, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
+    let lastTime = -1, lastFrames, progressTicks = 0, frozenSince = 0, lastLogAt = 0, lastRecoveryAt = 0;
     let recoveryTimes = [], everPlayed = false, lastChannel = null;
+    // Source resets are not recovery; only playback progress or navigation clears retry backoff.
+    let consecutiveRecoveries = 0;
     let neverStartedRecoveries = 0, channelUnavailable = false;
     let pendingRecovery = null, recoveryAttempt = 0;
     function finishRecovery(outcome, reason) {
@@ -974,6 +983,8 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: '
             const channel = channelKey();
             if (channel !== lastChannel) {
                 if (lastChannel !== null) {
+                    consecutiveRecoveries = 0;
+                    recoveryTimes = [];
                     externalUntil = 0;
                     externalResetPending = false;
                     rteSuspended = false;
@@ -992,7 +1003,13 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.11', platform: '
             if (rteSuspended) return;
             const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && time - lastTime > 0.05;
-            lastTime = time;
+            const frames = totalFrames(video);
+            const hasFrames = video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(frames) && Number.isFinite(lastFrames);
+            const progressing = advancing && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2
+                && (!hasFrames || frames > lastFrames);
+            progressTicks = progressing ? progressTicks + 1 : 0;
+            if (progressTicks >= 2) consecutiveRecoveries = 0;
+            lastTime = time; lastFrames = frames;
             if (advancing || video.ended) {
                 if (advancing) {
                     externalResetPending = false;
@@ -1385,7 +1402,7 @@ function createWorkerScriptURL(source, prefix) {
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.11';
+const VERSION = '2.8.12';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
