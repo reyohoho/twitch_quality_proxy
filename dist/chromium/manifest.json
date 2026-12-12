@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "ReYohoho Twitch Proxy 1080p/1440p (Russia)",
-  "version": "2.8.12",
-  "description": "Прокси для Twitch с поддержкой 1080p/1440p",
+  "name": "ReYohoho Twitch Quality",
+  "version": "2.8.13",
+  "description": "Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.",
   "permissions": [
     "declarativeNetRequest",
     "webNavigation",

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * ReYohoho Twitch Proxy - Build Script
+ * ReYohoho Twitch Quality - Build Script
  * 
  * Builds extensions for Firefox, Chromium and Userscript
  * from a single codebase.
@@ -471,7 +471,7 @@ function createZip(sourceDir, outputPath) {
 // Main build function
 function build(target) {
     console.log('='.repeat(50));
-    console.log('ReYohoho Twitch Proxy - Build Script');
+    console.log('ReYohoho Twitch Quality - Build Script');
     console.log('='.repeat(50));
     
     const targets = target ? [target] : ['firefox', 'chromium', 'userscript'];

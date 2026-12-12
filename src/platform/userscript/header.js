@@ -2,7 +2,7 @@
 // @name         ReYohoho Twitch Proxy + VAFT
 // @namespace    https://github.com/reyohoho
 // @version      2.4.5
-// @description  Прокси для Twitch с поддержкой 1080p/1440p; опция «Скрыть Audio Only» в настройках плеера
+// @description  Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
 // @match        https://twitch.tv/*

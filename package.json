@@ -1,7 +1,7 @@
 {
-  "name": "reyohoho-twitch-proxy",
-  "version": "2.8.12",
-  "description": "Прокси для Twitch с поддержкой 1080p/1440p и блокировкой рекламы (VAFT)",
+  "name": "reyohoho-twitch-quality",
+  "version": "2.8.13",
+  "description": "Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.",
   "author": "ReYohoho",
   "license": "MIT",
   "scripts": {
@@ -17,7 +17,7 @@
   },
   "keywords": [
     "twitch",
-    "proxy",
+    "quality",
     "1080p",
     "1440p",
     "adblock",

@@ -459,7 +459,7 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.12', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.13', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
 `;
         (document.head || document.documentElement).appendChild(script);
@@ -1402,7 +1402,7 @@ function createWorkerScriptURL(source, prefix) {
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.12';
+const VERSION = '2.8.13';
 const PROXY_SERVERS = [
     "https://proxy4.rte.net.ru/",
     "https://proxy7.rte.net.ru/",
