@@ -78,7 +78,7 @@ function diagnosticNetworkUrl(raw) {
         const url = new URL(raw);
         if (!/^https?:$/.test(url.protocol) || url.pathname === '/api/diagnostics/reports') return null;
         if (!(url.hostname === 'twitch.tv' || url.hostname.endsWith('.twitch.tv')
-            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru')
+            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru') || url.hostname === 'proxy16.eventlab.dev'
             || url.hostname.endsWith('.luminous.dev') || url.hostname.endsWith('.cdn-perfprod.com'))) return null;
         // Paths are useful for playlist/segment correlation; query strings can contain account credentials.
         return { host: url.hostname, path: url.pathname.slice(0, 400), kind: /usher\.ttvnw/.test(url.href) ? 'master'
@@ -317,7 +317,7 @@ function installDiagnosticHooks(source, network) {
             proxyObservation = { attempt: check.attempt, changed: !!check.changed, started: performance.now(),
                 eligibleSince: null, time: -1, frames: -1, ticks: 0, video: null };
             recorder.record('proxy.route', { attempt: check.attempt, status: check.status, proxy: check.proxy,
-                live: check.live, failed: check.failed, changed: !!check.changed });
+                live: check.live, failed: check.failed, candidates: check.candidates, transferFailures: check.transferFailures, changed: !!check.changed });
         } catch (_) {}
     });
     function observeProxyPlayback(video, state, now) {
@@ -456,5 +456,5 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.13', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }

@@ -53,7 +53,7 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
         fetch: rawFetch, Worker: NativeWorker, __rteDiagnostics: probe.diagnostics, location: { href: 'https://www.twitch.tv/channel' },
         localStorage: { getItem: key => key === 'reyohoho_stable_live' ? String(stable) : key === 'reyohoho_enabled' ? String(enabled) : null },
-        extensionEnabled: enabled, proxyRoute: '', liveRoute: '', RUSSIA_ONLY_CHANNELS: [],
+        extensionEnabled: enabled, proxyRoute: '', liveRoute: '', workerRoutes: [], RUSSIA_ONLY_CHANNELS: [],
         getAuthToken: () => '', getHideAudioOnly: () => false
     });
     ctx.window = ctx;

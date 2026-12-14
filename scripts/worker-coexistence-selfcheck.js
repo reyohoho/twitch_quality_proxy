@@ -71,8 +71,11 @@ function fixture(mode, extraFirst, rteSource) {
         URLSearchParams, Request, Response, Headers, AbortController, AbortSignal, TextDecoder, ReadableStream, DOMException,
         fetch: async input => { requests.push(typeof input === 'string' ? input : input.url); return new Response('#EXTM3U\n-unmuted'); },
         localStorage: { getItem: key => key === 'reyohoho_stable_live' ? String(mode.includes('stable')) : null },
-        extensionEnabled: true, proxyRoute: 'https://proxy.invalid/', liveRoute: '', RUSSIA_ONLY_CHANNELS: [],
-        getAuthToken: () => '', getHideAudioOnly: () => false, notifyIntercept() {}
+        extensionEnabled: true, proxyRoute: 'https://proxy.invalid/', liveRoute: '', workerRoutes: [
+            {id: 'normal', base: 'https://proxy.invalid/', auth: true},
+            {id: 'ddg', base: 'https://proxy16.eventlab.dev/', auth: false}
+        ], RUSSIA_ONLY_CHANNELS: [],
+        getAuthToken: () => 'fixture-only', getHideAudioOnly: () => false, notifyIntercept() {}
     });
     ctx.window = ctx;
     Object.setPrototypeOf(Worker, vm.runInContext('Function.prototype', ctx));
@@ -91,7 +94,8 @@ function fixture(mode, extraFirst, rteSource) {
     const imported = [];
     const worker = vm.createContext({ console: ctx.console, URL: TestURL, Request, Response, Headers,
         AbortController, AbortSignal, TextDecoder, ReadableStream, DOMException, setTimeout, clearTimeout, setInterval() {},
-        fetch: ctx.fetch, XMLHttpRequest: ctx.XMLHttpRequest, addEventListener() {}, postMessage() {} });
+        fetch: ctx.fetch, XMLHttpRequest: ctx.XMLHttpRequest,
+        addEventListener(type, fn) { if (type === 'message') (worker.messages ||= []).push(fn); }, postMessage() {} });
     worker.self = worker;
     worker.importScripts = url => {
         imported.push(url);
@@ -120,6 +124,17 @@ function fixture(mode, extraFirst, rteSource) {
                 if (mode.includes('userscript')) {
                     await result.worker.fetch('https://usher.ttvnw.net/api/channel/hls/fixture.m3u8');
                     assert(result.requests.at(-1).startsWith('https://proxy.invalid/https://usher.ttvnw.net/'), 'userscript still routes the playlist');
+                }
+                if (mode === 'userscript') {
+                    for (const id of ['normal', 'ddg', 'normal']) {
+                        for (const receive of result.worker.messages) receive({
+                            data: {type: 'reyohoho-initial-route', provider: id}, stopImmediatePropagation() {}
+                        });
+                        await result.worker.fetch('https://usher.ttvnw.net/api/channel/hls/fixture.m3u8');
+                        const url = new URL(result.requests.at(-1));
+                        assert.equal(url.host, id === 'ddg' ? 'proxy16.eventlab.dev' : 'proxy.invalid');
+                        assert.equal(url.searchParams.get('auth'), id === 'ddg' ? null : 'fixture-only');
+                    }
                 }
                 if (['stable', 'userscript', 'rte', 'ffz'].some(flag => mode.includes(flag))) {
                     const count = result.blobs.size;
@@ -189,7 +204,7 @@ async function browserCheck(rteSource, ffzSource) {
             const nativeWorkerString = Worker.toString();
             localStorage.setItem('reyohoho_stable_live', ${JSON.stringify(String(mode.includes('stable')))});
             localStorage.setItem('reyohoho_enabled', 'true');
-            const extensionEnabled = true, proxyRoute = '', liveRoute = '', RUSSIA_ONLY_CHANNELS = [];
+            const extensionEnabled = true, proxyRoute = '', liveRoute = '', workerRoutes = [], RUSSIA_ONLY_CHANNELS = [];
             function getAuthToken() { return ''; } function getHideAudioOnly() { return false; } function notifyIntercept() {}
             let sent = false;
             async function report(data) { if (sent) return; sent = true; await fetch('/result', { method: 'POST', body: JSON.stringify({ index: ${index}, ...data }) }); }

@@ -40,16 +40,16 @@
     let hideAudioOnlyEnabled = false;
     let stableLiveEnabled = false;
     let panelCompact = false;
+    let playbackNoteDismissed = false;
     let proxyStatus = { status: 'unknown' };
     // Tubernet sponsor block gate. Fail-closed: starts hidden and is only
     // revealed once the backend explicitly returns ad_enabled=true. A timeout,
     // network error or `false` keeps it hidden.
-    let tubernetAdEnabled = false;
+    let tubernetAdEnabled = null;
     // Playlist server picked in the panel (PROXY_PROVIDERS id) and the last
-    // health check per provider: { checking } or checkProxyProvider() + at.
+    // staged measurement for each server on this page.
     let proxyProviderId = 'auto';
     const providerChecks = {};
-    const PROVIDER_CHECK_TTL = 5 * 60 * 1000;
     let diagnostics;
     try { diagnostics = startContentDiagnostics({
         api, userscript: isUserscript, version: VERSION,
@@ -192,9 +192,10 @@
     // Load settings
     async function loadSettings() {
         try {
-            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact', 'stableLiveEnabled']);
+            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact', 'playbackNoteDismissed', 'stableLiveEnabled']);
             proxyProviderId = getProxyProvider(result.proxyProvider).id;
             panelCompact = result.panelCompact === true;
+            playbackNoteDismissed = result.playbackNoteDismissed === true;
             
             if (typeof result.extensionEnabled === 'boolean') {
                 extensionEnabled = result.extensionEnabled;
@@ -346,10 +347,9 @@
                 // Wait for the background to rebuild its rules so the reload uses them.
                 await api.runtime.sendMessage({ type: 'setProxyProvider', id: provider.id });
             } else {
-                // The userscript header reads these before the shared constants exist.
+                // The preference is shared; the live route is tab-local.
                 localStorage.setItem('reyohoho_proxy_provider', JSON.stringify(provider));
-                if (provider.base) localStorage.setItem('reyohoho_proxy_url', provider.base);
-                localStorage.setItem('reyohoho_live_url', provider.live || '');
+                userscriptRoutes.save(provider);
             }
             console.log(`[ReYohoho] Playlist server: ${provider.id}`);
             await diagnostics.flush('settings');
@@ -359,58 +359,167 @@
         }
     }
 
-    // Channel being watched (twitch.tv/<login>), or null on other pages.
-    const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 'inventory', 'drops', 'subscriptions',
-        'wallet', 'friends', 'downloads', 'turbo', 'p', 'jobs', 'store', 'prime', 'messages', 'following', 'u', 'login', 'signup']);
-    function currentChannel() {
-        const m = location.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/|$)/i);
-        return m && !NON_CHANNEL_PATHS.has(m[1].toLowerCase()) ? m[1].toLowerCase() : null;
-    }
-
-    function twitchAuthToken() {
-        const m = document.cookie.match(/(?:^|;\s*)auth-token=([^;]+)/);
-        return m ? decodeURIComponent(m[1]) : '';
-    }
+    // The background owns network samples. Only presentation state and the
+    // current page's queue live here. Old channel callbacks cannot paint a new tab.
+    const currentChannel = () => channelFromUrl(location.href);
+    let pickerChannel = null;
+    let generation = 0, autoStarted = false, running = 0;
+    let queue = [], applyTimer, lastRecovery = 0;
+    let selectionRevision = 0;
+    let scan = null;
 
     function providerState() {
-        const url = proxyStatus.proxyUrl || (isUserscript ? localStorage.getItem('reyohoho_proxy_url') : null);
-        // Live playlists go to the third-party one when the background picked it.
-        const current = PROXY_PROVIDERS.find((p) => p.id === proxyStatus.live) || PROXY_PROVIDERS.find((p) => p.base && p.base === url);
+        const current = PROXY_PROVIDERS.find(p => p.id === proxyStatus.live)
+            || PROXY_PROVIDERS.find(p => p.base && p.base === proxyStatus.proxyUrl);
         return {
-            id: proxyProviderId,
-            checks: providerChecks,
-            currentId: current ? current.id : null,
-            status: proxyStatus.status,
-            channel: currentChannel() || PROVIDER_CHECK_CHANNEL
+            id: proxyProviderId, checks: providerChecks, currentId: current?.id || null,
+            scan, enabled: extensionEnabled,
+            status: proxyStatus.status, channel: currentChannel(), directChannel: proxyStatus.directChannel
         };
     }
 
-    // Probe providers on the stream being watched (its max quality per server),
-    // skipping fresh or running checks; repaints as each answers.
-    function checkProviders(list) {
-        const channel = currentChannel() || PROVIDER_CHECK_CHANNEL;
-        list.filter((p) => p.id !== 'auto').forEach(async (p, index) => {
-            if (index) await new Promise(resolve => setTimeout(resolve, index * 100));
-            const c = providerChecks[p.id];
-            if (c && (c.checking || (c.channel === channel && Date.now() - c.at < PROVIDER_CHECK_TTL))) return;
-            providerChecks[p.id] = { checking: true };
-            updateProviderInPanels(providerState());
-            let result = await checkProxyProvider(p, channel, twitchAuthToken());
-            // Channel offline or refused through this server: the server itself may still be fine.
-            if (!result.ok && result.code >= 400 && result.code < 500 && channel !== PROVIDER_CHECK_CHANNEL) {
-                result = { ...(await checkProxyProvider(p)), quality: null };
-            }
-            providerChecks[p.id] = { ...result, channel, at: Date.now() };
-            updateProviderInPanels(providerState());
-        });
+    function resetPicker(channel) {
+        generation++;
+        selectionRevision++;
+        clearTimeout(applyTimer);
+        pickerChannel = channel;
+        autoStarted = false;
+        scan = null;
+        queue = [];
+        for (const id of Object.keys(providerChecks)) delete providerChecks[id];
+        updateProviderInPanels(providerState());
     }
 
-    // On menu open only the server in use is probed (shows its exit country).
+    async function routeRequest(message) {
+        if (isUserscript) return userscriptRoutes.handle(message);
+        return api.runtime.sendMessage(message);
+    }
+
+    function ownChecksPending() {
+        return scan?.pending.size && PROXY_PROVIDERS.some(p => p.base && scan.pending.has(p.id));
+    }
+
+    function reconsiderRoute() {
+        if (!extensionEnabled || proxyProviderId !== 'auto' || !pickerChannel || proxyStatus.directChannel) return;
+        const { currentId } = providerState();
+        if (providerChecks[currentId]?.checking || ownChecksPending()) return;
+        // Continue in pairs on network or playlist failures. A channel refused
+        // by two independently reachable routes is likely offline.
+        const own = PROXY_PROVIDERS.filter(p => p.base);
+        const tested = own.map(p => providerChecks[p.id]).filter(Boolean);
+        if (autoStarted && tested.length >= 2 && !tested.some(c => c.ok || c.checking)
+            && tested.filter(c => c.stage === 'channel').length < 2) {
+            const next = own.filter(p => !providerChecks[p.id]).slice(0, 2);
+            if (next.length) { checkProviders(next); return; }
+        }
+        const channel = pickerChannel, epoch = generation;
+        clearTimeout(applyTimer);
+        applyTimer = setTimeout(async () => {
+            if (epoch !== generation || currentChannel() !== channel || proxyProviderId !== 'auto' || ownChecksPending()) return;
+            try {
+                const base = await routeRequest({ type: 'applyChannelAuto', channel });
+                if (epoch !== generation || currentChannel() !== channel || !extensionEnabled || proxyProviderId !== 'auto') return;
+                selectionRevision++;
+                if (PROXY_SERVERS.includes(base)) {
+                    proxyStatus = { ...proxyStatus, proxyUrl: base, live: null, status: 'active' };
+                    const winner = PROXY_PROVIDERS.find(p => p.base === base);
+                    if (winner && !providerChecks[winner.id]) checkProviders([winner]);
+                } else await fetchProxyStatus();
+                updateProviderInPanels(providerState());
+            } catch (_) { /* A closed or reloaded tab has no route to update. */ }
+        }, 80);
+    }
+
+    async function runCheck({ provider, channel, epoch, force }) {
+        try {
+            if (epoch !== generation || currentChannel() !== channel) return;
+            const result = await routeRequest({ type: 'measureProvider', id: provider.id, channel, force });
+            if (epoch !== generation || currentChannel() !== channel) return;
+            providerChecks[provider.id] = result || { ok: false, channel, stage: 'error' };
+        } catch (_) {
+            if (epoch === generation) providerChecks[provider.id] = { ok: false, channel, stage: 'error' };
+        } finally {
+            running--;
+            if (epoch === generation && currentChannel() === channel) {
+                const completed = scan?.pending.delete(provider.id) && !scan.pending.size;
+                if (completed) scan.finishedAt = Date.now();
+                updateProviderInPanels(providerState());
+                if (provider.base) reconsiderRoute();
+            }
+            pumpChecks();
+        }
+    }
+
+    function pumpChecks() {
+        while (running < 3 && queue.length) {
+            running++;
+            void runCheck(queue.shift());
+        }
+    }
+
+    function hasFreshCheck(id) {
+        const sample = providerChecks[id];
+        const now = Date.now();
+        return sample?.expires > now && sample.recheckAt > now;
+    }
+
+    function checkProviders(list, force = false) {
+        const channel = currentChannel();
+        if (channel !== pickerChannel) resetPicker(channel);
+        if (!extensionEnabled || proxyStatus.directChannel) return;
+        for (const provider of list) {
+            if (!provider || provider.id === 'auto' || providerChecks[provider.id]?.checking) continue;
+            if (!force && hasFreshCheck(provider.id)) continue;
+            providerChecks[provider.id] = { checking: true, channel };
+            queue.push({ provider, channel, epoch: generation, force });
+        }
+        updateProviderInPanels(providerState());
+        pumpChecks();
+    }
+
+    function scanProviders(manual = false) {
+        const channel = currentChannel();
+        if (channel !== pickerChannel) resetPicker(channel);
+        if (scan?.pending.size || !extensionEnabled || proxyStatus.directChannel) return;
+        const list = PROXY_PROVIDERS.filter(p => p.id !== 'auto');
+        const pending = list.filter(p => manual || !hasFreshCheck(p.id));
+        if (!pending.length) return;
+        clearTimeout(applyTimer);
+        scan = { pending: new Set(pending.map(p => p.id)), total: list.length };
+        checkProviders(pending, manual ? 'manual' : false);
+    }
+
     function checkCurrentProvider() {
-        const s = providerState();
-        const id = s.id === 'auto' ? s.currentId : s.id;
+        const state = providerState();
+        const id = state.id === 'auto' ? state.currentId : state.id;
         if (id) checkProviders([getProxyProvider(id)]);
     }
+
+    function checkChannel(recovery = false) {
+        const channel = currentChannel();
+        if (channel !== pickerChannel) resetPicker(channel);
+        if (!channel || !extensionEnabled || proxyProviderId !== 'auto' || proxyStatus.directChannel
+            || proxyStatus.status !== 'active' || (autoStarted && !recovery)) return;
+        const current = PROXY_PROVIDERS.find(p => p.base && p.base === proxyStatus.proxyUrl);
+        if (!current || proxyStatus.live) return;
+        autoStarted = true;
+        const spare = PROXY_PROVIDERS.find(p => p.base && p !== current && p.base === proxyStatus.suggested)
+            || PROXY_PROVIDERS.find(p => p.base && p !== current && p.base !== DDG_RELAY);
+        checkProviders([current, spare], recovery);
+    }
+
+    // Only the player's existing recovery signal triggers an out-of-cycle
+    // check. Do not equate every buffering event with a failed proxy.
+    window.addEventListener('rte-diagnostic', event => {
+        if (proxyProviderId !== 'auto' || typeof event.detail !== 'string'
+            || !event.detail.includes('recovery.reload') || Date.now() - lastRecovery < 30000) return;
+        try {
+            const entry = JSON.parse(event.detail);
+            if (entry.type !== 'recovery.reload' || entry.data?.source !== 'watchdog') return;
+            lastRecovery = Date.now();
+            checkChannel(true);
+        } catch (_) {}
+    });
 
     // Save IRC proxy state. No reload needed: the wrapper picks up the
     // new flag on the next WebSocket construction, and we drop the
@@ -469,8 +578,25 @@
         return available;
     }
 
+    function setPlaybackNoteDismissed(hidden) {
+        playbackNoteDismissed = hidden;
+        document.querySelectorAll('.reyohoho-playback-note').forEach(note => { note.hidden = hidden; });
+    }
+
+    if (isUserscript) {
+        window.addEventListener('storage', event => {
+            if (event.key === 'reyohoho_playbackNoteDismissed') setPlaybackNoteDismissed(event.newValue === 'true');
+        });
+    }
+
     // UI Callbacks
     const callbacks = {
+        get playbackNoteDismissed() { return playbackNoteDismissed; },
+        async onDismissPlaybackNote() {
+            setPlaybackNoteDismissed(true);
+            try { await storageAdapter.set({ playbackNoteDismissed: true }); }
+            catch (_) { console.warn('[ReYohoho] Could not save the dismissed playback notice'); }
+        },
         get panelCompact() { return panelCompact; },
         onPanelCompactChange(compact) {
             panelCompact = compact;
@@ -482,7 +608,7 @@
         onIrcProxyToggle: saveIrcProxyEnabled,
         onHideAudioOnlyToggle: saveHideAudioOnlyEnabled,
         onProviderChange: saveProxyProvider,
-        onProviderCheck: () => checkProviders(PROXY_PROVIDERS),
+        onProviderCheck: scanProviders,
         onPanelShown: checkCurrentProvider,
         getDiagnosticId: () => diagnostics.getId?.(),
         getProviderState: providerState
@@ -490,6 +616,7 @@
 
     function publishProxyCheck() {
         let check = proxyStatus.check;
+        if (check?.proxy && proxyStatus.proxyUrl && check.proxy !== proxyStatus.proxyUrl) return;
         if (proxyStatus.status === 'disabled') {
             check = { ...check, attempt: check?.attempt || createDiagnosticId(), observe: true, status: 'disabled', at: Date.now() };
         }
@@ -500,40 +627,20 @@
 
     // Get proxy status from background script (extensions)
     async function fetchProxyStatus() {
-        if (!isExtension || !api) {
-            // For userscript, check localStorage
-            if (!extensionEnabled) {
-                proxyStatus = { status: 'disabled', check: globalThis.__rteDiagnostics?.proxyCheck || null };
-                publishProxyCheck();
-                return;
-            }
-            
-            // Route the header's findBestProxy left: '' = none (Twitch directly), null = not checked yet.
-            const proxyUrl = localStorage.getItem('reyohoho_proxy_url');
-            const liveUrl = localStorage.getItem('reyohoho_live_url');
-            const live = PROXY_PROVIDERS.find((p) => p.live && p.live === liveUrl);
-            if (proxyUrl === null) {
-                proxyStatus = { status: 'checking' };
-            } else {
-                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null,
-                    check: globalThis.__rteDiagnostics?.proxyCheck || null };
-                publishProxyCheck();
-            }
-            return;
-        }
-        
+        const channel = currentChannel(), revision = selectionRevision;
         try {
-            const response = await api.runtime.sendMessage({ type: 'getProxyStatus' });
-            if (response) {
-                proxyStatus = { status: response.status || 'unknown', ...response };
-                publishProxyCheck();
-            }
-        } catch (e) {
-            // Extension context may not be available
-            proxyStatus = { status: 'unknown' };
+            const response = isUserscript ? userscriptRoutes.status(channel)
+                : await api.runtime.sendMessage({ type: 'getProxyStatus', channel });
+            if (channel !== currentChannel() || revision !== selectionRevision) return;
+            if (response?.accountRevision != null && proxyStatus.accountRevision != null
+                && response.accountRevision !== proxyStatus.accountRevision) resetPicker(channel);
+            proxyStatus = { status: 'unknown', ...response };
+            publishProxyCheck();
+            checkChannel();
+        } catch (_) {
+            if (revision === selectionRevision) proxyStatus = { status: 'unknown' };
         }
     }
-
 
     // Build the snapshot of IRC-proxy state that the UI panel renders.
     function ircProxyState() {
@@ -564,7 +671,18 @@
         startObserver(getCurrentUIState);
         
         // Periodic check
-        setInterval(() => {
+        setInterval(async () => {
+            const channel = currentChannel();
+            if (channel !== pickerChannel) {
+                resetPicker(channel);
+                if (isUserscript) userscriptRoutes.leave();
+                await fetchProxyStatus();
+                if (channel === currentChannel() && document.querySelector('.reyohoho-server-picker:not([hidden])')) {
+                    scanProviders();
+                }
+            } else if (channel && !autoStarted && proxyProviderId === 'auto' && proxyStatus.status === 'checking') {
+                void fetchProxyStatus();
+            }
             tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         }, 500);
         
@@ -607,12 +725,20 @@
     if (isExtension && api && api.storage && api.storage.onChanged) {
         api.storage.onChanged.addListener((changes, namespace) => {
             if (namespace === 'local') {
+                if (changes.proxyProvider) {
+                    proxyProviderId = getProxyProvider(changes.proxyProvider.newValue).id;
+                    resetPicker(currentChannel());
+                }
+                if (changes.playbackNoteDismissed) {
+                    setPlaybackNoteDismissed(changes.playbackNoteDismissed.newValue === true);
+                }
                 if (changes.panelCompact) {
                     panelCompact = changes.panelCompact.newValue === true;
                     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => setPanelCompact(panel, panelCompact));
                 }
                 if (changes.extensionEnabled) {
                     extensionEnabled = changes.extensionEnabled.newValue !== false;
+                    resetPicker(currentChannel());
                     saveExtensionToLocalStorage(extensionEnabled);
                     updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }

@@ -12,23 +12,14 @@
 // @downloadURL  https://github.com/reyohoho/twitch_quality_proxy/raw/refs/heads/universal/dist/userscript/reyohoho-twitch.user.js
 // ==/UserScript==
 
+let userscriptRoutes;
+
 (function () {
     'use strict';
 
     // ============================================
     // PROXY CONFIGURATION
     // ============================================
-    const PROXY_SERVERS = [
-        'https://proxy4.rte.net.ru/',
-        'https://proxy7.rte.net.ru/',
-        'https://proxy5.rte.net.ru/',
-        'https://proxy6.rte.net.ru/'
-    ];
-
-    const RUSSIA_ONLY_LS_KEY = 'reyohoho_russia_only_channels';
-    const RUSSIA_ONLY_FETCH_INTERVAL_MS = 5 * 60 * 1000;
-    const RUSSIA_ONLY_FETCH_TIMEOUT_MS = 4000;
-
     function readRussiaOnlySync() {
         try {
             const raw = localStorage.getItem(RUSSIA_ONLY_LS_KEY);
@@ -52,54 +43,30 @@
     }
 
     async function refreshRussiaOnlyFromBackend() {
-        for (const base of PROXY_SERVERS) {
-            const url = String(base).replace(/\/?$/, '/') + 'russia-only-channels';
-            try {
-                const ctrl = new AbortController();
-                const tid = setTimeout(() => ctrl.abort(), RUSSIA_ONLY_FETCH_TIMEOUT_MS);
-                const res = await fetch(url, {
-                    method: 'GET',
-                    cache: 'no-store',
-                    mode: 'cors',
-                    signal: ctrl.signal
-                });
-                clearTimeout(tid);
-                if (!res.ok) continue;
-                const data = await res.json();
-                if (!data || !Array.isArray(data.channels)) continue;
-                const arr = data.channels
-                    .map(c => String(c || '').toLowerCase().trim())
-                    .filter(c => c.length > 0);
-                try { localStorage.setItem(RUSSIA_ONLY_LS_KEY, JSON.stringify(arr)); } catch (e) {}
-                RUSSIA_ONLY_CHANNELS = new Set(arr);
-                console.log(`[ReYohoho] russia-only refreshed from backend (${url}): ${RUSSIA_ONLY_CHANNELS.size}`);
-                return true;
-            } catch (e) {
-                // try next server
-            }
-        }
-        console.warn('[ReYohoho] russia-only refresh: no backend responded, keeping cached snapshot');
-        return false;
+        const last = localStorage.getItem('reyohoho_last_available_proxy');
+        const arr = await fetchRussiaOnlyChannels(proxyServersFor(getProxyProvider('auto'), last));
+        if (!arr) return false;
+        try { localStorage.setItem(RUSSIA_ONLY_LS_KEY, JSON.stringify(arr)); } catch (_) {}
+        RUSSIA_ONLY_CHANNELS = new Set(arr);
+        return true;
     }
 
     refreshRussiaOnlyFromBackend();
-    setInterval(refreshRussiaOnlyFromBackend, RUSSIA_ONLY_FETCH_INTERVAL_MS);
+    setInterval(refreshRussiaOnlyFromBackend, RUSSIA_ONLY_FETCH_INTERVAL);
 
     // Get saved settings from localStorage
     const extensionEnabled = localStorage.getItem('reyohoho_enabled') !== 'false'; // Default true
-    // Provider picked in the panel, stored whole by the UI (this header runs
-    // before the shared constants are defined). `live` = third-party URL
+    // Provider picked in the panel. `live` = third-party URL
     // template for live playlists; `base` = preferred ReYohoho server.
     const savedProvider = (() => {
         try { return JSON.parse(localStorage.getItem('reyohoho_proxy_provider') || 'null') || {}; } catch (e) { return {}; }
     })();
-    const LIVE_TEMPLATE = typeof savedProvider.live === 'string' ? savedProvider.live : '';
-    // Route as the last findBestProxy left it: ReYohoho server ('' = none
-    // answered, Twitch directly) and third-party live template ('' = none).
-    // findBestProxy refreshes both right away, before Twitch usually creates
-    // the player Worker, which reads them at creation.
-    let proxyRoute = localStorage.getItem('reyohoho_proxy_url') ?? PROXY_SERVERS[0];
-    let liveRoute = localStorage.getItem('reyohoho_live_url') ?? LIVE_TEMPLATE;
+    const picked = getProxyProvider(savedProvider.id);
+    // Only the preference is shared across tabs. Never read a different tab's active route.
+    const savedRoute = sessionStorage.getItem('reyohoho_proxy_url');
+    let proxyRoute = picked.base || (savedRoute === '' || PROXY_SERVERS.includes(savedRoute) ? savedRoute : PROXY_SERVERS[0]);
+    let liveRoute = picked.live || '';
+    let defaultRoute = null;
 
     function liveChannelOf(url) {
         const m = typeof url === 'string' && url.match(/^https:\/\/usher\.ttvnw\.net\/api\/(?:v2\/)?channel\/hls\/([^\/.?&#]+)\.m3u8/i);
@@ -136,7 +103,8 @@
     }
 
     // Get auth token from cookies
-    function getAuthToken() {
+    function getAuthToken(base = proxyRoute) {
+        if (!canSendTwitchAuth(base)) return "";
         const cookies = document.cookie.split(';');
         for (let cookie of cookies) {
             const [name, value] = cookie.trim().split('=');
@@ -166,7 +134,11 @@
     // ============================================
     // WORKER INTERCEPTION (CRITICAL!)
     // ============================================
+    // A worker can start while the initial transfer is still being verified.
+    // Send only provider IDs. A message must never supply a destination for an account token.
+    const workerRoutes = PROXY_PROVIDERS.map(({ id, base, live }) => ({ id, base, live, auth: canSendTwitchAuth(base) }));
     const originalWorker = window.Worker;
+    const routeWorkers = new Set();
     window.Worker = function (scriptURL, options) {
         if (!new.target) throw new TypeError('Worker requires new');
         // Skip disabled and module workers: this bootstrap uses classic importScripts.
@@ -192,11 +164,22 @@
 
             const proxyCode = (window.__rteDiagnosticWorkerSource || '') + `
                 (function() {
-                    const PROXY_URL = ${JSON.stringify(proxyRoute)};
-                    const AUTH_TOKEN = '${authTokenNow}';
+                    const routes = ${JSON.stringify(workerRoutes)};
+                    let PROXY_URL = ${JSON.stringify(proxyRoute)};
+                    const AUTH_TOKEN = ${JSON.stringify(authTokenNow)};
+                    let allowAuth = !!routes.find(route => route.base === PROXY_URL)?.auth;
                     const HIDE_AUDIO_ONLY = ${hideAudioOnlyForWorker ? 'true' : 'false'};
                     const RUSSIA_ONLY = new Set(${russiaOnlyJsonLiteral});
-                    const LIVE_TEMPLATE = ${JSON.stringify(liveRoute)};
+                    let LIVE_TEMPLATE = ${JSON.stringify(liveRoute)};
+                    self.addEventListener('message', event => {
+                        if (event.data?.type !== 'reyohoho-initial-route') return;
+                        event.stopImmediatePropagation();
+                        const route = routes.find(p => p.id === event.data.provider);
+                        const live = routes.find(p => p.id === event.data.live);
+                        PROXY_URL = route?.base || '';
+                        LIVE_TEMPLATE = live?.live || '';
+                        allowAuth = !!route?.auth;
+                    });
 
                     function isRussiaOnlyUsher(url) {
                         if (typeof url !== 'string') return false;
@@ -219,7 +202,7 @@
                             if (!PROXY_URL) return url; // no proxy answered: Twitch directly
                             let newUrl = PROXY_URL + url;
                             // Add auth token if available
-                            if (AUTH_TOKEN) {
+                            if (allowAuth && AUTH_TOKEN) {
                                 newUrl += (url.includes('?') ? '&' : '?') + 'auth=' + encodeURIComponent(AUTH_TOKEN);
                             }
                             if (HIDE_AUDIO_ONLY) {
@@ -276,8 +259,11 @@
             catch (error) { patched.revoke(); throw error; }
             worker.addEventListener('message', patched.revoke, { once: true });
             worker.addEventListener('error', patched.revoke, { once: true });
+            const reference = typeof WeakRef === 'function' ? new WeakRef(worker) : { deref: () => worker };
+            routeWorkers.add(reference);
+            worker.addEventListener('error', () => routeWorkers.delete(reference), { once: true });
             const terminate = worker.terminate;
-            worker.terminate = function () { patched.revoke(); return terminate.call(this); };
+            worker.terminate = function () { routeWorkers.delete(reference); patched.revoke(); return terminate.call(this); };
 
             console.log('[ReYohoho] Created patched worker with proxy hooks');
 
@@ -379,6 +365,47 @@
     window.__REYOHOHO_USERSCRIPT__ = true;
     window.__REYOHOHO_STORAGE__ = storage;
 
+    function setRoute(base, live) {
+        proxyRoute = base;
+        liveRoute = live?.live || '';
+        const message = { type: 'reyohoho-initial-route', provider: workerRoutes.find(p => p.base === base)?.id, live: live?.id };
+        for (const reference of routeWorkers) {
+            const worker = reference.deref();
+            if (!worker) { routeWorkers.delete(reference); continue; }
+            try { worker.postMessage(message); } catch (_) { routeWorkers.delete(reference); }
+        }
+        sessionStorage.setItem('reyohoho_proxy_url', proxyRoute);
+    }
+
+    userscriptRoutes = {
+        status(channel) {
+            const status = !extensionEnabled ? 'disabled' : !defaultRoute ? 'checking' : proxyRoute || liveRoute ? 'active' : 'direct';
+            return { status, proxyUrl: proxyRoute, suggested: bestChannelRoute(channel, proxyRoute, true), live: PROXY_PROVIDERS.find(p => p.live === liveRoute)?.id,
+                directChannel: RUSSIA_ONLY_CHANNELS.has(channel), check: globalThis.__rteDiagnostics?.proxyCheck };
+        },
+        save(provider) {
+            if (provider.base) sessionStorage.setItem('reyohoho_proxy_url', provider.base);
+            else sessionStorage.removeItem('reyohoho_proxy_url');
+        },
+        leave() {
+            if (defaultRoute && picked.id === 'auto') setRoute(defaultRoute.base, defaultRoute.live);
+        },
+        async handle({ type, id, channel, force }) {
+            if (!extensionEnabled || channel !== channelFromUrl(location.href) || RUSSIA_ONLY_CHANNELS.has(channel)) return null;
+            if (type === 'measureProvider') {
+                const provider = getProxyProvider(id);
+                if (provider.id === 'auto') return null;
+                return measureProvider(provider, channel, () => getAuthToken(provider.base), force);
+            }
+            if (type !== 'applyChannelAuto' || !defaultRoute || picked.id !== 'auto') return null;
+            const best = await confirmChannelRoute(channel, proxyRoute);
+            if (channel !== channelFromUrl(location.href)) return null;
+            if (best && (proxyRoute !== best || liveRoute)) setRoute(best, null);
+            if (!best && proxyRoute !== defaultRoute.base) setRoute(defaultRoute.base, defaultRoute.live);
+            return best;
+        }
+    };
+
     // Pick the route as the extension backgrounds do (proxy-checker.js):
     // the picked ReYohoho server or the next usable one, a third-party one for
     // live when the picked one answers or no ReYohoho server does, else Twitch.
@@ -390,15 +417,13 @@
         const order = proxyServersFor(provider, cachedProxy);
         const attempt = recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, null, { status: 'checking' });
         let probeResult = { failed: 0 };
-        const base = (await findAvailableProxy(order, result => { probeResult = result; })) || '';
+        const base = (await findAvailableProxy(order, result => { probeResult = result; }, !!provider.base)) || '';
         const live = await findLiveProvider(provider, base);
-        proxyRoute = base;
-        liveRoute = live ? live.live : '';
-        localStorage.setItem('reyohoho_proxy_url', proxyRoute);
-        localStorage.setItem('reyohoho_live_url', liveRoute);
+        defaultRoute = { base, live };
+        setRoute(base, live);
         if (provider.id === 'auto' && base) localStorage.setItem('reyohoho_last_available_proxy', base);
         recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: base || live ? 'active' : 'direct',
-            proxy: base || null, live: live?.id || null, failed: probeResult.failed, changed: false, observe: probeResult.failed > 0 });
+            proxy: base || null, live: live?.id || null, failed: probeResult.failed, candidates: probeResult.candidates, transferFailures: probeResult.transferFailures, changed: false, observe: probeResult.failed > 0 });
         console.log('[ReYohoho] Route: proxy ' + (proxyRoute || 'direct') + ', live ' + (live ? live.id : '-'));
     })();
 })();

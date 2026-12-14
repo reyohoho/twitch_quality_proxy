@@ -39,7 +39,8 @@ async function getTwitchAuthCookie(cookies, permissions) {
 // A ReYohoho server is usable when /proxy/status answers and its playlist
 // builds aren't at the in-flight cap: past it the server answers playlists
 // with 503 at once, while plain relays (the old HEAD google.com check) still pass.
-async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT, signal) {
+async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT, signal, info = {}) {
+    const started = Date.now();
     console.log(`[ReYohoho] Checking proxy: ${proxyUrl}`);
     const controller = new AbortController();
     let selectionAborted = false;
@@ -59,20 +60,27 @@ async function checkSingleProxy(proxyUrl, timeout = PROXY_CHECK_TIMEOUT, signal)
             mode: "cors",
             signal: controller.signal
         });
-        const status = response.ok ? await response.json() : null;
+        info.code = response.status;
+        const status = response.ok && validRelayResponse(proxyUrl, response) ? await response.json() : null;
         if (selectionAborted) return false;
 
         const load = status && status.overload;
         // 90%: a sample at the cap misses the 503s right after it, the cap is hit in bursts.
         const overloaded = !!load && load.inflight >= load.maxInflight * 0.9;
+        info.overloaded = overloaded;
+        if (Number.isFinite(load?.inflight) && Number.isFinite(load?.maxInflight)) {
+            info.load = { inflight: load.inflight, maxInflight: load.maxInflight };
+        }
         const isAvailable = !!status && !overloaded;
         console.log(`[ReYohoho] Proxy ${proxyUrl} status: ${isAvailable ? "Available" : "Unavailable"} (${response.status}${load ? `, inflight ${load.inflight}/${load.maxInflight}` : ""})`);
         return isAvailable;
     } catch (error) {
         if (selectionAborted) return false;
+        info.timeout = controller.signal.aborted;
         console.error(`[ReYohoho] Proxy ${proxyUrl} check failed:`, error.name, error.message);
         return false;
     } finally {
+        info.ms = Date.now() - started;
         clearTimeout(timeoutId);
         if (signal) signal.removeEventListener('abort', abortForSelection);
     }
@@ -100,30 +108,106 @@ function staggeredChecks(items, check) {
     };
 }
 
-// Staggered to avoid starting spares when the preferred server answers quickly;
-// the first usable one in `servers` order still wins.
-async function findAvailableProxy(servers = PROXY_SERVERS, onResult) {
-    console.log("[ReYohoho] Starting search for available proxy...");
+// nginx serves the same static bytes at every Quality entry. A status JSON can
+// fit on a stalled route, so hold the timeout through the last byte.
+const TRANSFER_BYTES = 50 * 1024;
+const TRANSFER_SHA256 = '3371533d519c73e4e54aa8de9546db3e4cfa432f0caa9fccdd92ea25253a4262';
+const TRANSFER_TTL = 10 * 60 * 1000;
+const transferPassed = new Map();
 
-    const scheduled = staggeredChecks(servers, (server, signal) => checkSingleProxy(server, PROXY_CHECK_TIMEOUT, signal));
-    let selected = null;
-    let failed = 0;
+async function transferStamp(base, save) {
+    const key = 'rteTransferV1:' + base;
+    const store = globalThis.browser?.storage?.local || globalThis.chrome?.storage?.local;
+    if (save !== undefined) transferPassed.set(base, save);
     try {
-        for (let i = 0; i < servers.length; i++) {
-            if (await scheduled.checks[i]) {
-                selected = servers[i];
-                console.log(`[ReYohoho] Found available proxy: ${selected}`);
-                return selected;
-            }
-            failed++;
+        if (save !== undefined) {
+            if (store) await store.set({ [key]: save });
+            else globalThis.localStorage?.setItem(key, String(save));
+        } else if (!transferPassed.has(base)) {
+            const stamp = store ? (await store.get([key]))[key] : globalThis.localStorage?.getItem(key);
+            if (stamp) transferPassed.set(base, Number(stamp));
         }
+    } catch (_) { /* Private windows may only support the in-memory cache. */ }
+    return transferPassed.get(base);
+}
 
-        console.warn("[ReYohoho] No available proxy found");
-        return null;
+async function checkTransfer(base, signal, failures, timeout = 3500) {
+    const age = Date.now() - await transferStamp(base);
+    if (signal?.aborted) return false;
+    if (age >= 0 && age < TRANSFER_TTL) return true;
+    const ctrl = new AbortController();
+    const cancel = () => ctrl.abort(signal.reason);
+    signal?.addEventListener('abort', cancel, { once: true });
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    let received = 0;
+    try {
+        const response = await fetch(base + 'proxy/transfer', {
+            signal: ctrl.signal, credentials: 'omit', cache: 'no-store', redirect: 'error', mode: 'cors'
+        });
+        if (response.status !== 200 || !validRelayResponse(base, response)) throw Error('status');
+        const length = response.headers.get('Content-Length');
+        if (length != null && Number(length) !== TRANSFER_BYTES) throw Error('length');
+        const reader = response.body.getReader();
+        const bytes = new Uint8Array(TRANSFER_BYTES);
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (received + value.length > bytes.length) throw Error('length');
+            bytes.set(value, received);
+            received += value.length;
+        }
+        if (received !== bytes.length) throw Error('length');
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+        const sha = Array.from(digest, n => n.toString(16).padStart(2, '0')).join('');
+        if (sha !== TRANSFER_SHA256 || ctrl.signal.aborted) throw Error('digest');
+        clearTimeout(timer);
+        await transferStamp(base, Date.now());
+        return true;
+    } catch (_) {
+        if (!signal?.aborted) failures.push({ base, received, timeout: ctrl.signal.aborted });
+        ctrl.abort('rte-proxy-selected');
+        return false;
     } finally {
-        scheduled.cancel();
-        try { onResult?.({ selected, failed }); } catch (_) {}
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
     }
+}
+
+async function findAvailableProxy(servers = PROXY_SERVERS, onResult, manual = false) {
+    const failed = new Set(), transferFailures = [];
+    function reject(base) {
+        failed.add(base);
+        proxyRetryAt.set(base, Date.now() + 30000);
+        return null;
+    }
+    async function status(base, signal, index) {
+        const ok = (await statusSample(base, signal, index ? 1500 : PROXY_CHECK_TIMEOUT))?.ok;
+        if (signal.aborted) return null;
+        return ok ? base : reject(base);
+    }
+
+    async function verified(base, signal) {
+        const sample = await transferSample(base, signal);
+        if (sample && !sample.ok) transferFailures.push({ base, received: sample.received, timeout: sample.timeout });
+        return sample?.ok;
+    }
+    // Only the winner of the lightweight checks downloads a test file.
+    let { value: selected } = await firstWorkingRoute(servers, status, manual);
+    if (selected && !await verified(selected, null)) {
+        reject(selected);
+        // A genuine body failure justifies checking spare routes concurrently.
+        const remaining = servers.filter(base => !failed.has(base));
+        const result = await firstWorkingRoute(remaining, async (base, signal, index) => {
+            if (!await status(base, signal, index)) return null;
+            const ok = await verified(base, signal);
+            if (signal.aborted) return null;
+            return ok ? base : reject(base);
+        }, false, 2);
+        selected = result.value;
+    }
+    if (selected) proxyRetryAt.delete(selected);
+    try { onResult?.({ selected, failed: failed.size, candidates: servers.length, transferFailures }); } catch (_) {}
+    return selected;
 }
 
 // Third-party provider for live playlists: the picked one while it answers,
@@ -134,7 +218,7 @@ async function findLiveProvider(picked, reyohohoBase) {
     const order = PROXY_PROVIDERS
         .filter((p) => p.live && (p === picked || !reyohohoBase))
         .sort((a, b) => (b === picked) - (a === picked));
-    const scheduled = staggeredChecks(order, (provider, signal) => checkProxyProvider(provider, undefined, '', signal));
+    const scheduled = staggeredChecks(order, (provider, signal) => playlistSample(provider, null, null, signal));
     try {
         for (let i = 0; i < order.length; i++) {
             const r = await scheduled.checks[i];

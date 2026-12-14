@@ -43,7 +43,7 @@ async function loadRussiaOnlyFromCache() {
 }
 
 async function refreshRussiaOnlyChannels() {
-    const list = await fetchRussiaOnlyChannels(PROXY_SERVERS);
+    const list = await fetchRussiaOnlyChannels(proxyServersFor(proxyProvider, lastAvailableProxy));
     if (!list) {
         console.warn('[ReYohoho] russia-only refresh: no servers responded, keeping current list');
         return false;
@@ -98,18 +98,20 @@ function createProxyListener(authToken = "") {
 
         // Third-party provider: live playlists only, rebuilt from the channel
         // (no token or query of the user leaves for them).
-        const liveChannel = liveProvider && extractTwitchChannelFromUsherUrl(originalUrl);
+        const channel = extractTwitchChannelFromUsherUrl(originalUrl);
+        const override = tabRoutes.lookup(details.tabId, channel);
+        const liveChannel = !override && liveProvider && channel;
         if (liveChannel) {
             return { redirectUrl: liveProvider.live.replace('{channel}', liveChannel) };
         }
 
         // No ReYohoho server usable: the rest (VODs) goes to Twitch directly.
-        if (!currentProxyUrl) return {};
-        const proxyUrl = currentProxyUrl;
+        const proxyUrl = override || currentProxyUrl;
+        if (!proxyUrl) return {};
         // Read the live toggle each time so a UI change applies on the
         // very next request without re-installing the listener.
         const hideAudioOnlyParam = hideAudioOnlyEnabled ? "&hide_audio_only=true" : "";
-        const redirectUrl = proxyUrl + originalUrl + authToken + hideAudioOnlyParam;
+        const redirectUrl = proxyUrl + originalUrl + (canSendTwitchAuth(proxyUrl) ? authToken : "") + hideAudioOnlyParam;
         console.log(`[ReYohoho] Using proxy: ${proxyUrl} (hideAudioOnly=${hideAudioOnlyEnabled})`);
         
         // Track successful intercept
@@ -191,6 +193,7 @@ async function checkAndUpdateProxy() {
     // Disabling must clear the route even while an earlier probe is still running.
     if (!extensionEnabled) {
         proxyStatus = 'disabled';
+        await tabRoutes.reset();
         await updateProxyRules(false);
         return;
     }
@@ -209,16 +212,16 @@ async function checkAndUpdateProxy() {
     let probeResult = { failed: 0 };
 
     try {
-        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; });
+        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; }, !!proxyProvider.base);
         currentProxyUrl = availableProxy;
+        // Old per-tab overrides take priority over the shared fallback.
+        if (!availableProxy) await tabRoutes.reset();
         liveProvider = await findLiveProvider(proxyProvider, availableProxy);
 
-        if (availableProxy === null && !liveProvider) {
-            proxyStatus = 'direct'; // no proxy answers: playlists go to Twitch as the page asked
-            await updateProxyRules(false);
-        } else {
-            await updateProxyRules(true);
-        }
+        // A later manual scan can recover one live route even in direct mode.
+        // Leave the passive listener installed so that route actually applies.
+        const installed = await updateProxyRules(true);
+        if (installed && extensionEnabled && !availableProxy && !liveProvider) proxyStatus = 'direct';
     } catch (error) {
         proxyStatus = 'error';
         console.error('[ReYohoho] Error in checkAndUpdateProxy:', error);
@@ -231,25 +234,38 @@ async function checkAndUpdateProxy() {
         const nextRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
         const changed = !!previousRoute && previousRoute !== nextRoute;
         recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: extensionEnabled ? proxyStatus : 'disabled',
-            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed,
+            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed, candidates: probeResult.candidates, transferFailures: probeResult.transferFailures,
             changed, observe: extensionEnabled && (changed || probeResult.failed > 0) });
         proxyCheckInProgress = false;
     }
 }
 
+const tabRoutes = createTabRoutes(api);
+
 // Message listener
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'diagnosticReport') return false;
+    if (message.type === 'measureProvider' || message.type === 'applyChannelAuto') {
+        (async () => {
+            try { sendResponse(await tabRoutes.handle(message, sender)); }
+            catch (_) { sendResponse(null); }
+        })();
+        return true;
+    }
     if (message.type === 'getProxyStatus') {
+        const route = tabRoutes.lookup(sender.tab?.id, message.channel);
         sendResponse({
-            proxyUrl: currentProxyUrl,
-            status: extensionEnabled ? proxyStatus : 'disabled',
+            proxyUrl: route || currentProxyUrl,
+            accountRevision: tabRoutes.accountRevision,
+            suggested: proxyProvider.id === 'auto' ? bestChannelRoute(message.channel, route || currentProxyUrl, true) : null,
+            directChannel: !!message.channel && russiaOnlyChannelsSet.has(message.channel),
+            status: extensionEnabled ? (route ? 'active' : proxyStatus) : 'disabled',
             lastInterceptTime: lastInterceptTime,
             check: globalThis.__rteDiagnostics?.proxyCheck || null,
             interceptCount: interceptCount,
             extensionEnabled: extensionEnabled,
             provider: proxyProvider.id,
-            live: liveProvider && liveProvider.id
+            live: !route && liveProvider ? liveProvider.id : null
         });
     } else if (message.type === 'extensionToggle') {
         extensionEnabled = message.enabled;
@@ -282,6 +298,7 @@ api.storage.onChanged.addListener((changes, namespace) => {
 // check order). Waits out a running check, which would skip the new provider.
 async function applyProxyProvider(id) {
     proxyProvider = getProxyProvider(id);
+    await tabRoutes.reset();
     while (proxyCheckInProgress) await new Promise((r) => setTimeout(r, 100));
     lastCheckTime = 0;
     await checkAndUpdateProxy();

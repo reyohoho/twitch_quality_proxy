@@ -3,8 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+let resets = 0;
+const createTabRoutes = () => ({ async reset() { resets++; }, lookup() { return null; } });
 const { getTwitchAuthCookie } = require('../src/core/proxy-checker');
-const { PROXY_SERVERS, getProxyProvider, proxyServersFor } = require('../src/core/constants');
+const { PROXY_SERVERS, getProxyProvider, canSendTwitchAuth, proxyServersFor } = require('../src/core/constants');
 const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src/core/diagnostics');
 
 (async () => {
@@ -71,7 +73,7 @@ const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src
             }
         }
     };
-    const ctx = vm.createContext({ chrome, getTwitchAuthCookie, console: { log() {}, warn() {}, error(...args) { errors.push(args); } },
+    const ctx = vm.createContext({ chrome, createTabRoutes, getTwitchAuthCookie, canSendTwitchAuth, console: { log() {}, warn() {}, error(...args) { errors.push(args); } },
         recordDiagnosticProxyCheck: () => null,
         getProxyProvider: () => ({ id: 'auto' }), proxyServersFor: () => [],
         findAvailableProxy: async () => 'https://proxy.invalid/', findLiveProvider: async () => null,
@@ -90,6 +92,11 @@ const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src
     assert.deepEqual([...rules.keys()], [1, 100]);
     assert(cookieUrls.every(url => url === 'https://www.twitch.tv/'), 'read cookies at the granted page origin');
     assert.equal(errors.length, 0);
+
+    await ctx.updateProxyRules(true, PROXY_SERVERS[0]);
+    assert.match(rules.get(1).action.redirect.regexSubstitution, /auth=fixture-auth/);
+    await ctx.updateProxyRules(true, 'https://proxy16.eventlab.dev/');
+    assert.doesNotMatch(rules.get(1).action.redirect.regexSubstitution, /auth=|fixture-auth/);
 
     failNext = true;
     const recovered = await Promise.all([
@@ -137,7 +144,7 @@ const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src
     const firefoxSource = fs.readFileSync(path.join(__dirname, '../src/platform/firefox/background.js'), 'utf8');
     const begin = firefoxSource.indexOf('let proxyRulesUpdate =');
     const end = firefoxSource.indexOf('\nasync function checkAndUpdateProxy(', begin);
-    const firefox = vm.createContext({ recordDiagnosticProxyCheck: () => null, getTwitchAuthCookie, console: { log() {}, error() {} }, proxyStatus: 'checking', proxyListener: null, extensionEnabled: true, lastCheckTime: 0,
+    const firefox = vm.createContext({ createTabRoutes, recordDiagnosticProxyCheck: () => null, getTwitchAuthCookie, console: { log() {}, error() {} }, proxyStatus: 'checking', proxyListener: null, extensionEnabled: true, lastCheckTime: 0,
         createProxyListener: () => () => {},
         api: { cookies: chrome.cookies, webRequest: { onBeforeRequest: { addListener() {}, removeListener() {} } } } });
     vm.runInContext(firefoxSource.slice(begin, end), firefox);
@@ -171,8 +178,8 @@ const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src
                 cookies: { async get() { return null; } },
                 declarativeNetRequest: { async getDynamicRules() { return []; }, async updateDynamicRules() {} }
             };
-            const context = vm.createContext({ chrome: api, console: { log() {}, warn() {}, error() {} },
-                PROXY_SERVERS, getProxyProvider, proxyServersFor, getTwitchAuthCookie, recordDiagnosticProxyCheck,
+            const context = vm.createContext({ chrome: api, createTabRoutes, console: { log() {}, warn() {}, error() {} },
+                PROXY_SERVERS, getProxyProvider, canSendTwitchAuth, proxyServersFor, getTwitchAuthCookie, recordDiagnosticProxyCheck,
                 __rteDiagnostics: createDiagnosticRecorder('background'), CHECK_INTERVAL: 30000,
                 RUSSIA_ONLY_FETCH_INTERVAL: 60000, setTimeout, setInterval() {},
                 findAvailableProxy: async (order, report) => { orders.push([...order]); report({ selected: order[0], failed: 0 }); return order[0]; },
@@ -202,6 +209,12 @@ const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src
         background.findLiveProvider = async () => ({ id: 'fixture-live' });
         await background.forceCheck();
         assert.equal(background.selectionState().check.changed, true, 'a live-only route change is not hidden by an unchanged base');
+        const before = resets;
+        background.findAvailableProxy = async () => null;
+        background.findLiveProvider = async () => null;
+        await background.forceCheck();
+        assert.equal(resets, before + 1, 'direct mode clears old per-tab overrides');
+        assert.equal(background.selectionState().status, 'direct');
         store.proxyProvider = 'proxy5';
         background = restarted();
         await background.loadExtensionState();
@@ -226,12 +239,18 @@ const { createDiagnosticRecorder, recordDiagnosticProxyCheck } = require('../src
     ]) {
         const values = new Map([['reyohoho_last_available_proxy', cached]]);
         let first;
-        const context = vm.createContext({ extensionEnabled: true, savedProvider, proxyRoute: '', liveRoute: '',
+        const updates = [];
+        const context = vm.createContext({ defaultRoute: null, setRoute: base => updates.push(base),
+            workerRoutes: PROXY_SERVERS.map(base => ({base, id: new URL(base).hostname.split('.')[0]})),
+            extensionEnabled: true, savedProvider, proxyRoute: '', liveRoute: '',
             localStorage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
             getProxyProvider, proxyServersFor, recordDiagnosticProxyCheck, __rteDiagnostics: createDiagnosticRecorder('main'),
             findAvailableProxy: async (order, report) => { first = order[0]; report({ selected, failed: 0 }); return selected; },
             findLiveProvider: async () => null, console: { log() {} } });
         await vm.runInContext(userscriptCheck, context);
+        assert.equal(updates.length, 1);
+        assert.equal(updates[0], selected || '');
+        assert.equal(context.defaultRoute.base, selected || '');
         assert.equal(first, expectedFirst, 'userscript honors cached auto preference but not over a manual choice');
         assert.equal(values.get('reyohoho_last_available_proxy'), expectedCache, 'userscript remembers auto success, including default settings, but keeps it after failure');
     }

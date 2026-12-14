@@ -62,7 +62,7 @@ async function refreshRussiaOnlyChannels() {
     if (russiaOnlyRefreshInProgress) return false;
     russiaOnlyRefreshInProgress = true;
     try {
-        const list = await fetchRussiaOnlyChannels(PROXY_SERVERS);
+        const list = await fetchRussiaOnlyChannels(proxyServersFor(proxyProvider, lastAvailableProxy));
         // Update timestamp regardless of success: avoids hammering dead servers
         // on every navigation when the backend is unreachable.
         lastRussiaOnlyRefreshAt = Date.now();
@@ -119,7 +119,7 @@ async function replaceProxyRules(enable, proxyUrl) {
 
             try {
                 const cookie = await getTwitchAuthCookie(chrome.cookies, chrome.permissions);
-                if (cookie && cookie.value) {
+                if (cookie && cookie.value && canSendTwitchAuth(proxyUrl)) {
                     authParam = "&auth=" + cookie.value;
                     console.log("[ReYohoho] Auth token retrieved");
                 }
@@ -212,6 +212,7 @@ async function checkAndUpdateProxy() {
     // Disabling must clear the route even while an earlier probe is still running.
     if (!extensionEnabled) {
         proxyStatus = 'disabled';
+        await tabRoutes.reset();
         await updateProxyRules(false, null);
         return;
     }
@@ -235,7 +236,9 @@ async function checkAndUpdateProxy() {
     let probeResult = { failed: 0 };
 
     try {
-        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; });
+        const availableProxy = await findAvailableProxy(proxyServersFor(proxyProvider, lastAvailableProxy), result => { probeResult = result; }, !!proxyProvider.base);
+        // Old per-tab overrides take priority over the shared fallback.
+        if (!availableProxy) await tabRoutes.reset();
         liveProvider = await findLiveProvider(proxyProvider, availableProxy);
 
         if (availableProxy || liveProvider) {
@@ -258,24 +261,37 @@ async function checkAndUpdateProxy() {
         const nextRoute = currentProxyUrl || liveProvider ? `${currentProxyUrl || ''}|${liveProvider?.id || ''}` : null;
         const changed = !!previousRoute && previousRoute !== nextRoute;
         recordDiagnosticProxyCheck(globalThis.__rteDiagnostics, attempt, { status: extensionEnabled ? proxyStatus : 'disabled',
-            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed,
+            proxy: currentProxyUrl, live: liveProvider?.id || null, failed: probeResult.failed, candidates: probeResult.candidates, transferFailures: probeResult.transferFailures,
             changed, observe: extensionEnabled && (changed || probeResult.failed > 0) });
         proxyCheckInProgress = false;
     }
 }
 
+const tabRoutes = createTabRoutes(chrome, chrome.declarativeNetRequest);
+
 // Message listener
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'diagnosticReport') return false;
+    if (message.type === 'measureProvider' || message.type === 'applyChannelAuto') {
+        (async () => {
+            try { sendResponse(await tabRoutes.handle(message, sender)); }
+            catch (_) { sendResponse(null); }
+        })();
+        return true;
+    }
     if (message.type === 'getProxyStatus') {
+        const route = tabRoutes.lookup(sender.tab?.id, message.channel);
         sendResponse({
-            proxyUrl: currentProxyUrl,
-            status: extensionEnabled ? proxyStatus : 'disabled',
+            proxyUrl: route || currentProxyUrl,
+            accountRevision: tabRoutes.accountRevision,
+            suggested: proxyProvider.id === 'auto' ? bestChannelRoute(message.channel, route || currentProxyUrl, true) : null,
+            directChannel: !!message.channel && russiaOnlyChannelsSet.has(message.channel),
+            status: extensionEnabled ? (route ? 'active' : proxyStatus) : 'disabled',
             rulesActive: rulesActive,
             check: globalThis.__rteDiagnostics?.proxyCheck || null,
             extensionEnabled: extensionEnabled,
             provider: proxyProvider.id,
-            live: liveProvider && liveProvider.id
+            live: !route && liveProvider ? liveProvider.id : null
         });
     } else if (message.type === 'extensionToggle') {
         extensionEnabled = message.enabled;
@@ -299,6 +315,7 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
     }
     if (changes.hideAudioOnlyEnabled) {
         hideAudioOnlyEnabled = changes.hideAudioOnlyEnabled.newValue === true;
+        tabRoutes.refresh().catch(() => {});
         // Refresh the DNR rule with the new query param. We deliberately
         // keep currentProxyUrl as-is to avoid an unnecessary proxy probe.
         if (extensionEnabled && currentProxyUrl) {
@@ -311,6 +328,7 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
 // check order). Waits out a running check, which would skip the new provider.
 async function applyProxyProvider(id) {
     proxyProvider = getProxyProvider(id);
+    await tabRoutes.reset();
     while (proxyCheckInProgress) await new Promise((r) => setTimeout(r, 100));
     lastCheckTime = 0;
     await checkAndUpdateProxy();

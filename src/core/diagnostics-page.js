@@ -148,7 +148,7 @@ function installDiagnosticHooks(source, network) {
             proxyObservation = { attempt: check.attempt, changed: !!check.changed, started: performance.now(),
                 eligibleSince: null, time: -1, frames: -1, ticks: 0, video: null };
             recorder.record('proxy.route', { attempt: check.attempt, status: check.status, proxy: check.proxy,
-                live: check.live, failed: check.failed, changed: !!check.changed });
+                live: check.live, failed: check.failed, candidates: check.candidates, transferFailures: check.transferFailures, changed: !!check.changed });
         } catch (_) {}
     });
     function observeProxyPlayback(video, state, now) {

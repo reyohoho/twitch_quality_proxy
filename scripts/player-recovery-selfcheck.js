@@ -688,6 +688,7 @@ assert(!syncSource.includes('STALL_WATCHDOG'));
 async function checkSettingsMirrors() {
     const content = read('src/content.js');
     const saved = new Map(), reloads = [];
+    const note = { hidden: false };
     let changed;
     const context = vm.createContext({
         console, localStorage: {
@@ -696,12 +697,13 @@ async function checkSettingsMirrors() {
         },
         storageAdapter: { get: async () => ({
             extensionEnabled: true, vaftEnabled: true, stableLiveEnabled: true,
-            ircProxyEnabled: true, hideAudioOnlyEnabled: true
+            ircProxyEnabled: true, hideAudioOnlyEnabled: true, playbackNoteDismissed: true
         }) },
         diagnostics: { async flush() {} },
         location: { reload: () => reloads.push(new Map(saved)) },
-        getProxyProvider: () => ({ id: 'auto' }), injectVAFT() {},
-        proxyProviderId: 'auto', panelCompact: false, extensionEnabled: true,
+        getProxyProvider: () => ({ id: 'auto' }), injectVAFT() {}, resetPicker() {}, currentChannel: () => null,
+        proxyProviderId: 'auto', panelCompact: false, playbackNoteDismissed: false, extensionEnabled: true,
+        document: { querySelectorAll: selector => selector === '.reyohoho-playback-note' ? [note] : [] },
         vaftEnabled: false, vaftInitialized: false, stableLiveEnabled: false,
         ircProxyEnabled: false, hideAudioOnlyEnabled: false, ircProxyAvailable: true,
         isExtension: true, api: { storage: { onChanged: { addListener: fn => { changed = fn; } } } },
@@ -712,7 +714,7 @@ async function checkSettingsMirrors() {
         'isExtensionEnabledSync', 'isStableLiveEnabledSync', 'isIrcProxyEnabledSync',
         'isIrcProxyAvailableSync', 'isHideAudioOnlyEnabledSync', 'saveStableLiveToLocalStorage',
         'saveExtensionToLocalStorage', 'saveVaftToLocalStorage', 'saveIrcProxyEnabledToLocalStorage',
-        'saveHideAudioOnlyToLocalStorage', 'loadSettings'
+        'saveHideAudioOnlyToLocalStorage', 'loadSettings', 'setPlaybackNoteDismissed'
     ]) vm.runInContext(extractFunction(content, name), context);
     const start = content.indexOf('    // Listen for storage changes (extensions)');
     const end = content.indexOf('    // Main initialization', start);
@@ -726,6 +728,11 @@ async function checkSettingsMirrors() {
     }
     await context.loadSettings();
     assert.strictEqual(reloads.length, 1, 'no reload loop once settings are mirrored');
+    assert.equal(context.playbackNoteDismissed, true, 'prior dismissal is restored before panel creation');
+    changed({ playbackNoteDismissed: { newValue: true } }, 'local');
+    assert.equal(note.hidden, true, 'another tab can dismiss the warning');
+    changed({ playbackNoteDismissed: {} }, 'local');
+    assert.equal(note.hidden, false, 'clearing preferences restores the warning');
     changed({
         extensionEnabled: { newValue: false }, vaftEnabled: { newValue: false },
         stableLiveEnabled: { newValue: false }

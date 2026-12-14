@@ -4,12 +4,24 @@
 
 const VERSION = '2.4.5';
 
+// Distinct networks first. The protected EventLab relay terminates TLS at DDG.
+// It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
+const DDG_RELAY = 'https://proxy16.eventlab.dev/';
 const PROXY_SERVERS = [
-    "https://proxy4.rte.net.ru/",
-    "https://proxy7.rte.net.ru/",
-    "https://proxy5.rte.net.ru/",
-    "https://proxy6.rte.net.ru/"
-];
+    'proxy4', 'proxy7', 'proxy5', 'proxy-backup-ro', 'proxy6',
+    'proxy9', 'proxy13', 'proxy8', 'proxy10', 'proxy14',
+    'proxy18', 'proxy15', 'proxy11', 'proxy20', 'proxy19', 'proxy17'
+].map(name => 'https://' + name + '.rte.net.ru' + (name === 'proxy19' ? ':9443/' : '/'));
+PROXY_SERVERS.push(DDG_RELAY);
+
+function canSendTwitchAuth(base) {
+    return PROXY_SERVERS.includes(base) && base !== DDG_RELAY;
+}
+
+// The DDG-only vhost sets this marker after validating the peer address.
+function validRelayResponse(base, response) {
+    return base !== DDG_RELAY || (!response.redirected && response.headers.get('X-RTE-Relay') === 'eventlab-ddg');
+}
 
 // Playlist servers the user can pick in the panel. 'auto' (default) = first
 // reachable PROXY_SERVERS entry; a ReYohoho server = that one first, the rest
@@ -23,7 +35,7 @@ const PROXY_PROVIDERS = [
     { id: 'auto', label: 'Авто' },
     ...PROXY_SERVERS.map((base) => {
         const id = base.split('/')[2].split('.')[0];
-        return { id, label: id, base };
+        return { id, label: base === DDG_RELAY ? 'proxy16 · DDG · без OAuth' : id, base };
     }),
     { id: 'luminous-eu', label: 'Luminous EU', live: 'https://eu.luminous.dev/playlist/{channel}?' + LUMINOUS_QUERY },
     { id: 'luminous-eu2', label: 'Luminous EU2', live: 'https://eu2.luminous.dev/playlist/{channel}?' + LUMINOUS_QUERY },
@@ -40,10 +52,63 @@ function getProxyProvider(id) {
     return PROXY_PROVIDERS.find((p) => p.id === id) || PROXY_PROVIDERS[0];
 }
 
-// ReYohoho servers to try, the picked one first.
+// This is a soft, per-runtime backoff. A failed route remains usable as a last resort.
+// The last successful automatic choice is persisted by each platform.
+const proxyRetryAt = new Map();
 function proxyServersFor(provider, lastAvailableProxy) {
-    const preferred = provider?.base || (provider?.id === 'auto' && PROXY_SERVERS.includes(lastAvailableProxy) ? lastAvailableProxy : null);
-    return preferred ? [preferred, ...PROXY_SERVERS.filter(s => s !== preferred)] : PROXY_SERVERS;
+    const manual = PROXY_SERVERS.includes(provider?.base) ? provider.base : null;
+    const preferred = manual || (provider?.id === 'auto' && lastAvailableProxy !== DDG_RELAY ? lastAvailableProxy : null);
+    const now = Date.now();
+    const priority = s => s === manual ? -2 : proxyRetryAt.get(s) > now ? 1 : s === preferred ? -1 : 0;
+    return [...PROXY_SERVERS].sort((a, b) => priority(a) - priority(b));
+}
+
+// Start backups 100 ms apart with a bounded number of outstanding requests.
+// Keep the first route's priority for a short window, or its full timeout in manual mode.
+function firstWorkingRoute(servers, probe, manual = false, limit = 5) {
+    return new Promise(resolve => {
+        const controller = new AbortController();
+        let next = 0, active = 0, failed = 0, timer, grace;
+        let preferredPending = true, backup = null;
+        function finish(value) {
+            clearTimeout(timer);
+            clearTimeout(grace);
+            controller.abort('rte-proxy-selected');
+            resolve({ value, failed });
+        }
+        function release() {
+            preferredPending = false;
+            if (backup !== null) finish(backup);
+        }
+        function schedule() {
+            if (controller.signal.aborted || backup !== null || timer !== undefined) return;
+            if (next === servers.length) {
+                if (!active) finish(null);
+            } else if (active < limit) timer = setTimeout(start, 100);
+        }
+        async function start() {
+            timer = undefined;
+            const index = next++;
+            active++;
+            schedule();
+            let value = null;
+            try { value = await probe(servers[index], controller.signal, index); } catch (_) {}
+            if (controller.signal.aborted) return;
+            active--;
+            if (value != null) {
+                if (index === 0 || !preferredPending) return finish(value);
+                if (backup === null) backup = value;
+                clearTimeout(timer);
+                return;
+            }
+            failed++;
+            if (index === 0) release();
+            schedule();
+        }
+        if (!servers.length) return finish(null);
+        if (!manual) grace = setTimeout(release, 350);
+        start();
+    });
 }
 
 // Best variant of a master playlist as Twitch names it ("1440p60", "1080p"), or null.
@@ -61,14 +126,14 @@ function maxQualityOf(master) {
 
 // Health check as playback does it: the channel's master playlist through the
 // provider. A bare ping lies (PerfProd sits behind Cloudflare, which answers
-// even when the origin is dead). The user's token goes to ReYohoho servers
-// only (in a header, out of URLs and logs), as playback sends it there.
+// even when the origin is dead). Only allowlisted direct ReYohoho routes
+// receive the optional account header during checks.
 // Resolves { ok, ms, country, quality } or { ok: false, code }.
 async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '', signal) {
     const url = provider.live
         ? provider.live.replace('{channel}', channel)
         : provider.base + 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true';
-    const headers = authToken && provider.base ? { 'X-Auth-Token': authToken } : {};
+    const headers = authToken && canSendTwitchAuth(provider.base) ? { 'X-Auth-Token': authToken } : {};
     const started = Date.now();
     const ctrl = new AbortController();
     const cancel = () => ctrl.abort(signal.reason);
@@ -80,14 +145,14 @@ async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, au
     const pageFetch = typeof content === 'object' && content && typeof content.fetch === 'function'
         ? (u, o) => content.fetch(u, o) : fetch;
     try {
-        const res = await pageFetch(url, { cache: 'no-store', headers, signal: ctrl.signal });
-        const text = res.ok ? await res.text() : '';
-        if (!text.startsWith('#EXTM3U')) return { ok: false, code: res.status };
+        const res = await pageFetch(url, { cache: 'no-store', headers, redirect: provider.base ? 'error' : 'follow', signal: ctrl.signal });
+        const text = res.ok && validRelayResponse(provider.base, res) ? await res.text() : '';
+        if (!text.startsWith('#EXTM3U') || !text.includes('#EXT-X-STREAM-INF:')) return { ok: false, code: res.status };
         // v2 master: "USER-COUNTRY",VALUE="NL"; v1: USER-COUNTRY="NL"
         const m = text.match(/USER-COUNTRY(?:",VALUE=|=)"([A-Z]{2})"/);
         return { ok: true, ms: Date.now() - started, country: m ? m[1] : null, quality: maxQualityOf(text) };
     } catch (e) {
-        return { ok: false, code: signal?.aborted ? 'cancelled' : 0 };
+        return { ok: false, code: signal?.aborted ? 'cancelled' : 0, timeout: ctrl.signal.aborted && !signal?.aborted };
     } finally {
         clearTimeout(tid);
         signal?.removeEventListener('abort', cancel);
@@ -107,25 +172,26 @@ const TUBERNET_AD_FETCH_TIMEOUT = 4000;
 // any failure (timeout, network error, non-OK status, malformed body) so a
 // flaky/unreachable backend never surfaces the sponsor block.
 async function fetchTubernetAdEnabled() {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), TUBERNET_AD_FETCH_TIMEOUT);
     try {
-        const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), TUBERNET_AD_FETCH_TIMEOUT);
         const res = await fetch(TUBERNET_AD_ENABLED_URL, {
             method: 'GET',
             cache: 'no-store',
             mode: 'cors',
             signal: ctrl.signal
         });
-        clearTimeout(tid);
         if (!res.ok) {
             console.warn(`[ReYohoho] tubernet ad-enabled -> HTTP ${res.status}`);
             return false;
         }
         const data = await res.json();
-        return data && data.ad_enabled === true;
+        return data?.ad_enabled === true;
     } catch (e) {
         console.warn('[ReYohoho] tubernet ad-enabled fetch failed:', e.name || e.message);
         return false;
+    } finally {
+        clearTimeout(tid);
     }
 }
 
@@ -226,6 +292,19 @@ const RUSSIA_ONLY_LS_KEY = 'reyohoho_russia_only_channels';
 const RUSSIA_ONLY_FETCH_INTERVAL = 5 * 60 * 1000; // 5 минут
 const RUSSIA_ONLY_FETCH_TIMEOUT = 4000;
 
+const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 'inventory', 'drops', 'subscriptions',
+    'wallet', 'friends', 'downloads', 'turbo', 'p', 'jobs', 'store', 'prime', 'messages', 'following', 'u', 'login', 'signup',
+    'clip', 'clips', 'moderator', 'popout', 'embed', 'collections', 'team', 'teams', 'creatorcamp']);
+function channelFromUrl(url) {
+    try {
+        const page = new URL(url);
+        if (!['www.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(page.hostname)) return null;
+        const match = page.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/(?:chat|stream-manager))?\/?$/i);
+        const login = match?.[1].toLowerCase();
+        return login && !NON_CHANNEL_PATHS.has(login) ? login : null;
+    } catch (_) { return null; }
+}
+
 function extractTwitchChannelFromUsherUrl(url) {
     if (!url || typeof url !== 'string') return null;
     const m = url.match(/usher\.ttvnw\.net\/api\/(?:v[12]\/)?channel\/hls\/([^\/.?&#]+)\.m3u8/i);
@@ -233,35 +312,26 @@ function extractTwitchChannelFromUsherUrl(url) {
 }
 
 async function fetchRussiaOnlyChannels(servers) {
-    if (!Array.isArray(servers) || servers.length === 0) return null;
-    for (const base of servers) {
-        const url = String(base || '').replace(/\/?$/, '/') + RUSSIA_ONLY_ENDPOINT_PATH;
+    if (!Array.isArray(servers) || !servers.length) return null;
+    const result = await firstWorkingRoute(servers, async (base, signal, index) => {
+        const ctrl = new AbortController();
+        const abort = () => ctrl.abort(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+        const tid = setTimeout(() => ctrl.abort(), index ? 1500 : RUSSIA_ONLY_FETCH_TIMEOUT);
         try {
-            const ctrl = new AbortController();
-            const tid = setTimeout(() => ctrl.abort(), RUSSIA_ONLY_FETCH_TIMEOUT);
-            const res = await fetch(url, {
-                method: 'GET',
-                cache: 'no-store',
-                mode: 'cors',
-                signal: ctrl.signal
+            const response = await fetch(base + RUSSIA_ONLY_ENDPOINT_PATH, {
+                cache: 'no-store', mode: 'cors', signal: ctrl.signal
             });
+            if (!response.ok || !validRelayResponse(base, response)) return null;
+            const data = await response.json();
+            if (!Array.isArray(data?.channels)) return null;
+            return data.channels.map(c => String(c || '').toLowerCase().trim()).filter(Boolean);
+        } finally {
             clearTimeout(tid);
-            if (!res.ok) {
-                console.warn(`[ReYohoho] russia-only fetch ${url} -> HTTP ${res.status}`);
-                continue;
-            }
-            const data = await res.json();
-            if (data && Array.isArray(data.channels)) {
-                return data.channels
-                    .map(c => String(c || '').toLowerCase().trim())
-                    .filter(c => c.length > 0);
-            }
-            console.warn(`[ReYohoho] russia-only fetch ${url}: invalid response shape`);
-        } catch (e) {
-            console.warn(`[ReYohoho] russia-only fetch ${url} failed:`, e.name || e.message);
+            signal.removeEventListener('abort', abort);
         }
-    }
-    return null;
+    });
+    return result.value;
 }
 
 // IRC chat WebSocket proxy
@@ -276,6 +346,7 @@ if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         VERSION,
         PROXY_SERVERS,
+        canSendTwitchAuth,
         PROXY_PROVIDERS,
         PROVIDER_CHECK_CHANNEL,
         getProxyProvider,

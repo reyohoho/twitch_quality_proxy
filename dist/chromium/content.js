@@ -6,13 +6,25 @@
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.13';
+const VERSION = '2.8.19';
+// Distinct networks first. The protected EventLab relay terminates TLS at DDG.
+// It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
+const DDG_RELAY = 'https://proxy16.eventlab.dev/';
 const PROXY_SERVERS = [
-    "https://proxy4.rte.net.ru/",
-    "https://proxy7.rte.net.ru/",
-    "https://proxy5.rte.net.ru/",
-    "https://proxy6.rte.net.ru/"
-];
+    'proxy4', 'proxy7', 'proxy5', 'proxy-backup-ro', 'proxy6',
+    'proxy9', 'proxy13', 'proxy8', 'proxy10', 'proxy14',
+    'proxy18', 'proxy15', 'proxy11', 'proxy20', 'proxy19', 'proxy17'
+].map(name => 'https://' + name + '.rte.net.ru' + (name === 'proxy19' ? ':9443/' : '/'));
+PROXY_SERVERS.push(DDG_RELAY);
+
+function canSendTwitchAuth(base) {
+    return PROXY_SERVERS.includes(base) && base !== DDG_RELAY;
+}
+
+// The DDG-only vhost sets this marker after validating the peer address.
+function validRelayResponse(base, response) {
+    return base !== DDG_RELAY || (!response.redirected && response.headers.get('X-RTE-Relay') === 'eventlab-ddg');
+}
 
 // Playlist servers the user can pick in the panel. 'auto' (default) = first
 // reachable PROXY_SERVERS entry; a ReYohoho server = that one first, the rest
@@ -26,7 +38,7 @@ const PROXY_PROVIDERS = [
     { id: 'auto', label: 'Авто' },
     ...PROXY_SERVERS.map((base) => {
         const id = base.split('/')[2].split('.')[0];
-        return { id, label: id, base };
+        return { id, label: base === DDG_RELAY ? 'proxy16 · DDG · без OAuth' : id, base };
     }),
     { id: 'luminous-eu', label: 'Luminous EU', live: 'https://eu.luminous.dev/playlist/{channel}?' + LUMINOUS_QUERY },
     { id: 'luminous-eu2', label: 'Luminous EU2', live: 'https://eu2.luminous.dev/playlist/{channel}?' + LUMINOUS_QUERY },
@@ -43,10 +55,63 @@ function getProxyProvider(id) {
     return PROXY_PROVIDERS.find((p) => p.id === id) || PROXY_PROVIDERS[0];
 }
 
-// ReYohoho servers to try, the picked one first.
+// This is a soft, per-runtime backoff. A failed route remains usable as a last resort.
+// The last successful automatic choice is persisted by each platform.
+const proxyRetryAt = new Map();
 function proxyServersFor(provider, lastAvailableProxy) {
-    const preferred = provider?.base || (provider?.id === 'auto' && PROXY_SERVERS.includes(lastAvailableProxy) ? lastAvailableProxy : null);
-    return preferred ? [preferred, ...PROXY_SERVERS.filter(s => s !== preferred)] : PROXY_SERVERS;
+    const manual = PROXY_SERVERS.includes(provider?.base) ? provider.base : null;
+    const preferred = manual || (provider?.id === 'auto' && lastAvailableProxy !== DDG_RELAY ? lastAvailableProxy : null);
+    const now = Date.now();
+    const priority = s => s === manual ? -2 : proxyRetryAt.get(s) > now ? 1 : s === preferred ? -1 : 0;
+    return [...PROXY_SERVERS].sort((a, b) => priority(a) - priority(b));
+}
+
+// Start backups 100 ms apart with a bounded number of outstanding requests.
+// Keep the first route's priority for a short window, or its full timeout in manual mode.
+function firstWorkingRoute(servers, probe, manual = false, limit = 5) {
+    return new Promise(resolve => {
+        const controller = new AbortController();
+        let next = 0, active = 0, failed = 0, timer, grace;
+        let preferredPending = true, backup = null;
+        function finish(value) {
+            clearTimeout(timer);
+            clearTimeout(grace);
+            controller.abort('rte-proxy-selected');
+            resolve({ value, failed });
+        }
+        function release() {
+            preferredPending = false;
+            if (backup !== null) finish(backup);
+        }
+        function schedule() {
+            if (controller.signal.aborted || backup !== null || timer !== undefined) return;
+            if (next === servers.length) {
+                if (!active) finish(null);
+            } else if (active < limit) timer = setTimeout(start, 100);
+        }
+        async function start() {
+            timer = undefined;
+            const index = next++;
+            active++;
+            schedule();
+            let value = null;
+            try { value = await probe(servers[index], controller.signal, index); } catch (_) {}
+            if (controller.signal.aborted) return;
+            active--;
+            if (value != null) {
+                if (index === 0 || !preferredPending) return finish(value);
+                if (backup === null) backup = value;
+                clearTimeout(timer);
+                return;
+            }
+            failed++;
+            if (index === 0) release();
+            schedule();
+        }
+        if (!servers.length) return finish(null);
+        if (!manual) grace = setTimeout(release, 350);
+        start();
+    });
 }
 
 // Best variant of a master playlist as Twitch names it ("1440p60", "1080p"), or null.
@@ -64,14 +129,14 @@ function maxQualityOf(master) {
 
 // Health check as playback does it: the channel's master playlist through the
 // provider. A bare ping lies (PerfProd sits behind Cloudflare, which answers
-// even when the origin is dead). The user's token goes to ReYohoho servers
-// only (in a header, out of URLs and logs), as playback sends it there.
+// even when the origin is dead). Only allowlisted direct ReYohoho routes
+// receive the optional account header during checks.
 // Resolves { ok, ms, country, quality } or { ok: false, code }.
 async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, authToken = '', signal) {
     const url = provider.live
         ? provider.live.replace('{channel}', channel)
         : provider.base + 'https://usher.ttvnw.net/api/channel/hls/' + channel + '.m3u8?allow_source=true&allow_audio_only=true&fast_bread=true';
-    const headers = authToken && provider.base ? { 'X-Auth-Token': authToken } : {};
+    const headers = authToken && canSendTwitchAuth(provider.base) ? { 'X-Auth-Token': authToken } : {};
     const started = Date.now();
     const ctrl = new AbortController();
     const cancel = () => ctrl.abort(signal.reason);
@@ -83,14 +148,14 @@ async function checkProxyProvider(provider, channel = PROVIDER_CHECK_CHANNEL, au
     const pageFetch = typeof content === 'object' && content && typeof content.fetch === 'function'
         ? (u, o) => content.fetch(u, o) : fetch;
     try {
-        const res = await pageFetch(url, { cache: 'no-store', headers, signal: ctrl.signal });
-        const text = res.ok ? await res.text() : '';
-        if (!text.startsWith('#EXTM3U')) return { ok: false, code: res.status };
+        const res = await pageFetch(url, { cache: 'no-store', headers, redirect: provider.base ? 'error' : 'follow', signal: ctrl.signal });
+        const text = res.ok && validRelayResponse(provider.base, res) ? await res.text() : '';
+        if (!text.startsWith('#EXTM3U') || !text.includes('#EXT-X-STREAM-INF:')) return { ok: false, code: res.status };
         // v2 master: "USER-COUNTRY",VALUE="NL"; v1: USER-COUNTRY="NL"
         const m = text.match(/USER-COUNTRY(?:",VALUE=|=)"([A-Z]{2})"/);
         return { ok: true, ms: Date.now() - started, country: m ? m[1] : null, quality: maxQualityOf(text) };
     } catch (e) {
-        return { ok: false, code: signal?.aborted ? 'cancelled' : 0 };
+        return { ok: false, code: signal?.aborted ? 'cancelled' : 0, timeout: ctrl.signal.aborted && !signal?.aborted };
     } finally {
         clearTimeout(tid);
         signal?.removeEventListener('abort', cancel);
@@ -110,25 +175,26 @@ const TUBERNET_AD_FETCH_TIMEOUT = 4000;
 // any failure (timeout, network error, non-OK status, malformed body) so a
 // flaky/unreachable backend never surfaces the sponsor block.
 async function fetchTubernetAdEnabled() {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), TUBERNET_AD_FETCH_TIMEOUT);
     try {
-        const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), TUBERNET_AD_FETCH_TIMEOUT);
         const res = await fetch(TUBERNET_AD_ENABLED_URL, {
             method: 'GET',
             cache: 'no-store',
             mode: 'cors',
             signal: ctrl.signal
         });
-        clearTimeout(tid);
         if (!res.ok) {
             console.warn(`[ReYohoho] tubernet ad-enabled -> HTTP ${res.status}`);
             return false;
         }
         const data = await res.json();
-        return data && data.ad_enabled === true;
+        return data?.ad_enabled === true;
     } catch (e) {
         console.warn('[ReYohoho] tubernet ad-enabled fetch failed:', e.name || e.message);
         return false;
+    } finally {
+        clearTimeout(tid);
     }
 }
 
@@ -229,6 +295,19 @@ const RUSSIA_ONLY_LS_KEY = 'reyohoho_russia_only_channels';
 const RUSSIA_ONLY_FETCH_INTERVAL = 5 * 60 * 1000; // 5 минут
 const RUSSIA_ONLY_FETCH_TIMEOUT = 4000;
 
+const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 'inventory', 'drops', 'subscriptions',
+    'wallet', 'friends', 'downloads', 'turbo', 'p', 'jobs', 'store', 'prime', 'messages', 'following', 'u', 'login', 'signup',
+    'clip', 'clips', 'moderator', 'popout', 'embed', 'collections', 'team', 'teams', 'creatorcamp']);
+function channelFromUrl(url) {
+    try {
+        const page = new URL(url);
+        if (!['www.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(page.hostname)) return null;
+        const match = page.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/(?:chat|stream-manager))?\/?$/i);
+        const login = match?.[1].toLowerCase();
+        return login && !NON_CHANNEL_PATHS.has(login) ? login : null;
+    } catch (_) { return null; }
+}
+
 function extractTwitchChannelFromUsherUrl(url) {
     if (!url || typeof url !== 'string') return null;
     const m = url.match(/usher\.ttvnw\.net\/api\/(?:v[12]\/)?channel\/hls\/([^\/.?&#]+)\.m3u8/i);
@@ -236,35 +315,26 @@ function extractTwitchChannelFromUsherUrl(url) {
 }
 
 async function fetchRussiaOnlyChannels(servers) {
-    if (!Array.isArray(servers) || servers.length === 0) return null;
-    for (const base of servers) {
-        const url = String(base || '').replace(/\/?$/, '/') + RUSSIA_ONLY_ENDPOINT_PATH;
+    if (!Array.isArray(servers) || !servers.length) return null;
+    const result = await firstWorkingRoute(servers, async (base, signal, index) => {
+        const ctrl = new AbortController();
+        const abort = () => ctrl.abort(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+        const tid = setTimeout(() => ctrl.abort(), index ? 1500 : RUSSIA_ONLY_FETCH_TIMEOUT);
         try {
-            const ctrl = new AbortController();
-            const tid = setTimeout(() => ctrl.abort(), RUSSIA_ONLY_FETCH_TIMEOUT);
-            const res = await fetch(url, {
-                method: 'GET',
-                cache: 'no-store',
-                mode: 'cors',
-                signal: ctrl.signal
+            const response = await fetch(base + RUSSIA_ONLY_ENDPOINT_PATH, {
+                cache: 'no-store', mode: 'cors', signal: ctrl.signal
             });
+            if (!response.ok || !validRelayResponse(base, response)) return null;
+            const data = await response.json();
+            if (!Array.isArray(data?.channels)) return null;
+            return data.channels.map(c => String(c || '').toLowerCase().trim()).filter(Boolean);
+        } finally {
             clearTimeout(tid);
-            if (!res.ok) {
-                console.warn(`[ReYohoho] russia-only fetch ${url} -> HTTP ${res.status}`);
-                continue;
-            }
-            const data = await res.json();
-            if (data && Array.isArray(data.channels)) {
-                return data.channels
-                    .map(c => String(c || '').toLowerCase().trim())
-                    .filter(c => c.length > 0);
-            }
-            console.warn(`[ReYohoho] russia-only fetch ${url}: invalid response shape`);
-        } catch (e) {
-            console.warn(`[ReYohoho] russia-only fetch ${url} failed:`, e.name || e.message);
+            signal.removeEventListener('abort', abort);
         }
-    }
-    return null;
+    });
+    return result.value;
 }
 
 // IRC chat WebSocket proxy
@@ -275,6 +345,122 @@ const IRC_PROXY_CHECK_INTERVAL = 30000; // 30 seconds
 const IRC_PROXY_CHECK_TIMEOUT = 3000;
 
 
+
+// Fixed links only. Text from the public goal feed is inserted with textContent.
+const BOOSTY_PAGE = 'https://boosty.to/sentryward';
+const SUPPORT_LINKS = [
+    ['boosty', 'Boosty', 'Подписка', BOOSTY_PAGE + '/purchase/3653268?ssource=DIRECT&share=subscription_link',
+        '<path fill="currentColor" d="M13 1 4 14h6l-1 9 11-14h-7l2-8z"/>'],
+    ['web', 'Tribute', 'На сайте', 'https://web.tribute.tg/s/1fZY',
+        '<g fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M2.5 12h19"/></g>'],
+    ['telegram', 'Tribute', 'В Telegram', 'https://t.me/tribute/app?startapp=s1fZY',
+        '<path fill="currentColor" d="M21 3 2 10.4c-1.1.5-1.1 1.1-.1 1.4l4.8 1.5L18 6.2c.5-.3.9-.1.5.3L9.3 15l-.4 4.9 2.8-2.7 5.3 3.9c1 .6 1.6.3 1.8-.9L22.3 4c.2-1.1-.4-1.4-1.3-1z"/>']
+];
+
+function supportLinks() {
+    const [boosty, web, telegram] = SUPPORT_LINKS.map(([kind, name, label, href, icon]) => {
+        const text = kind === 'boosty' ? name : kind === 'web' ? 'Сайт' : 'ТГ';
+        return `<a class="reyohoho-support-link" data-via="${kind}" href="${href}" target="_blank" rel="noopener noreferrer"
+                   aria-label="${name} · ${label}" title="${name} · ${label}">
+            <svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span>${text}</span>
+        </a>`;
+    });
+    return `${boosty}
+        <span class="reyohoho-tribute" role="group" aria-label="Tribute">
+            <span class="reyohoho-tribute-label"><svg class="reyohoho-heart-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 14.2 6.9 13.2C3.1 9.8.6 7.5.6 4.7.6 2.4 2.4.6 4.7.6c1.3 0 2.5.6 3.3 1.5C8.8 1.2 10 .6 11.3.6c2.3 0 4.1 1.8 4.1 4.1 0 2.8-2.5 5.1-6.3 8.5L8 14.2z"/></svg>Tribute</span>${web}${telegram}
+        </span>`;
+}
+
+function placeSupportLinks(panel, top) {
+    const links = panel.querySelector('.reyohoho-links');
+    const target = top ? panel.querySelector('.reyohoho-support-card') : panel;
+    if (links.parentElement !== target) target.appendChild(links);
+}
+
+function openBoostyGoal(payload) {
+    if (!Array.isArray(payload?.data)) throw Error('Invalid goal feed');
+    let best = null;
+    for (const goal of payload.data) {
+        if (!goal || goal.finishTime != null || !(Number(goal.targetSum) > 0)) continue;
+        const priority = Number(goal.priority) || 0;
+        const created = Number(goal.createdAt) || 0;
+        const target = Number(goal.currencyTargetSums?.RUB ?? goal.targetSum);
+        const current = Number(goal.currencyCurrentSums?.RUB ?? goal.currentSum ?? 0);
+        if (!Number.isFinite(target) || target <= 0 || !Number.isFinite(current) || current < 0) continue;
+        if (best && (priority < best.priority || (priority === best.priority && created <= best.created))) continue;
+        const line = String(goal.description || '').trim().split('\n')[0].trim();
+        const title = line.replace(/^[a-zA-Z][^/]*\/(?=[А-Яа-яЁё])/, '');
+        best = { title: title || 'Поддержать проект', current, target, priority, created };
+    }
+    return best;
+}
+
+let goalCache = null, goalRetryAt = 0, goalRequest = null;
+async function loadBoostyGoal() {
+    if (Date.now() < goalRetryAt) return goalCache;
+    if (goalRequest) return goalRequest;
+    goalRequest = (async () => {
+        for (const host of ['proxy6', 'proxy4']) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 3500);
+            try {
+                const url = 'https://' + host + '.rte.net.ru/proxy/boosty-goals';
+                const options = { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: ctrl.signal };
+                const response = typeof content !== 'undefined' && content.fetch
+                    ? await content.fetch(url, options) : await fetch(url, options);
+                if (!response.ok) continue;
+                goalCache = openBoostyGoal(await response.json());
+                goalRetryAt = Date.now() + 15 * 60000;
+                return goalCache;
+            } catch (_) { /* Try the other Quality origin. */ }
+            finally { clearTimeout(timer); }
+        }
+        goalCache = null;
+        goalRetryAt = Date.now() + 60000;
+        return null;
+    })();
+    try { return await goalRequest; }
+    finally { goalRequest = null; }
+}
+
+function renderSupport(panel, goal) {
+    const card = panel.querySelector('.reyohoho-goal');
+    placeSupportLinks(panel, !goal);
+    card.hidden = !goal;
+    panel.querySelector('.reyohoho-support-card').hidden = !!goal;
+    if (!goal) return;
+    const percent = Math.round(goal.current * 100 / goal.target);
+    const rubles = sum => Math.floor(sum).toLocaleString('ru-RU') + ' ₽';
+    const name = card.querySelector('.reyohoho-goal-name');
+    name.textContent = goal.title;
+    name.title = goal.title;
+    card.querySelector('progress').value = Math.min(100, 100 * goal.current / goal.target);
+    card.querySelector('.reyohoho-goal-percent').textContent = percent + '%';
+    card.querySelector('.reyohoho-goal-sums').textContent = rubles(goal.current) + ' из ' + rubles(goal.target);
+}
+
+// One draw per opening. Status updates and asynchronous responses keep that draw.
+function choosePromotion(panel, adEnabled) {
+    if (adEnabled == null) {
+        panel.dataset.promo = 'pending';
+        return;
+    }
+    panel.dataset.adEnabled = String(adEnabled === true);
+    panel.dataset.promo = adEnabled === true && Math.random() < 0.5 ? 'sponsor' : 'support';
+    const sponsor = panel.dataset.promo === 'sponsor';
+    panel.querySelector('.reyohoho-sponsor').hidden = !sponsor;
+    const support = panel.querySelector('.reyohoho-promo-support');
+    support.hidden = sponsor;
+    if (sponsor) {
+        placeSupportLinks(panel, false);
+        return;
+    }
+    if (goalCache || Date.now() < goalRetryAt) renderSupport(panel, goalCache);
+    void (async () => {
+        const goal = await loadBoostyGoal();
+        if (!support.hidden) renderSupport(panel, goal);
+    })();
+}
 
 // ============================================
 // ReYohoho Twitch Proxy - UI Panel
@@ -324,13 +510,30 @@ function getIrcProxyDisplay(extensionEnabled, ircProxy) {
 // One provider health check for the picker: { status: idle|checking|ok|bad, text }.
 // Quality is shown only when it was measured on the stream being watched.
 function providerCheckView(check, channel) {
-    if (!check) return { status: 'idle', text: '' };
+    if (!check || check.channel !== channel || check.expires <= Date.now()) return { status: 'idle', text: '' };
     if (check.checking) return { status: 'checking', text: 'Проверка…' };
-    if (!check.ok) return { status: 'bad', text: check.code ? 'Недоступен · ' + check.code : 'Нет ответа' };
-    const parts = [check.country || '—'];
-    if (check.quality && check.channel === channel) parts.push(check.quality);
+    const details = [];
+    if (check.load) details.push('Занято ' + check.load.inflight + ' из ' + check.load.maxInflight);
+    if (check.verifiedAt) details.push('50 КиБ проверены');
+    const title = details.join(' · ');
+    if (check.stage === 'load') return { status: 'bad', text: 'Перегружен' + (check.load ? ' · ' + check.load.inflight + '/' + check.load.maxInflight : ''), title };
+    if (check.stage === 'transfer') {
+        const size = (Math.floor((check.received || 0) * 10 / 1024) / 10).toLocaleString('ru-RU');
+        const text = check.received === 51200 ? 'Ошибка проверки файла'
+            : (check.timeout ? 'Таймаут' : 'Обрыв') + ' · ' + size + ' из 50 КиБ';
+        return { status: 'bad', text, title: 'Получено ' + (check.received || 0) + ' из 51 200 байт' };
+    }
+    if (check.stage === 'error') return { status: 'bad', text: 'Не удалось проверить' };
+    if (check.stage === 'channel') return { status: 'channel', text: 'Стрим недоступен · ' + check.code, title: 'На тестовом канале сервер ответил' };
+    if (!check.ok) {
+        if (check.timeout) return { status: 'bad', text: check.stage === 'status' ? 'Таймаут сервера' : 'Таймаут плейлиста', title };
+        const text = check.code === 200 ? 'Некорректный ответ' : check.code ? 'Недоступен · ' + check.code : 'Нет ответа';
+        return { status: 'bad', text, title };
+    }
+    const parts = channel ? [check.country || '—'] : ['Тест', check.country || '—'];
+    if (check.quality && channel) parts.push(check.quality);
     parts.push(check.ms + ' мс');
-    return { status: 'ok', text: parts.join(' · ') };
+    return { status: 'ok', text: parts.join(' · '), title };
 }
 
 // Notice when the playlist comes from a different server: the picked server
@@ -351,24 +554,47 @@ function renderProviderSection(panel, state) {
     const root = panel.querySelector('.reyohoho-server');
     if (!root || !state) return;
     const selected = getProxyProvider(state.id);
+    const refresh = root.querySelector('.reyohoho-refresh');
+    const pending = state.scan?.pending.size || 0;
+    const unavailable = !state.enabled || state.directChannel;
+    refresh.disabled = !!(pending || unavailable);
+    refresh.setAttribute('aria-busy', String(pending > 0));
+    const channelLabel = root.querySelector('.reyohoho-scan-channel');
+    const progress = root.querySelector('.reyohoho-scan-progress');
+    const label = state.channel ? '#' + state.channel : 'Тест · ' + PROVIDER_CHECK_CHANNEL;
+    const message = !state.enabled ? 'Прокси выключен' : state.directChannel ? 'Напрямую через Twitch'
+        : pending ? 'Проверено ' + (state.scan.total - pending) + ' из ' + state.scan.total
+        : state.scan?.finishedAt ? 'Готово в ' + new Date(state.scan.finishedAt).toLocaleTimeString('ru-RU')
+        : 'Статусы серверов';
+    if (channelLabel.textContent !== label) channelLabel.textContent = label;
+    if (progress.textContent !== message) progress.textContent = message;
+    const help = root.querySelector('.reyohoho-scan-help');
+    const hint = !state.channel ? 'Проверяем доступность на тестовом стриме. Качество появится на канале.'
+        : selected.id === 'auto' ? 'Авто сравнивает качество и скорость. Новый сервер используется при следующем запросе плейлиста.'
+        : 'Если выбранный сервер недоступен, плеер получит плейлист через резервный.';
+    if (help.textContent !== hint) help.textContent = hint;
     const current = PROXY_PROVIDERS.find((p) => p.id === state.currentId);
     const shown = selected.id === 'auto' ? current : selected;
     const view = shown ? providerCheckView(state.checks[shown.id], state.channel) : { status: 'idle', text: '' };
     root.querySelector('.reyohoho-server-name').textContent = selected.id === 'auto' && shown ? 'Авто · ' + shown.label : selected.label;
     const notice = root.querySelector('.reyohoho-server-fallback');
-    const noticeText = fallbackNotice(selected, current, state.status);
+    const noticeText = state.directChannel ? 'Для этого канала плейлист загружается напрямую с Twitch'
+        : fallbackNotice(selected, current, state.status);
     if (notice && notice.textContent !== noticeText) notice.textContent = noticeText; // unchanged text isn't re-announced
     const meta = root.querySelector('.reyohoho-server-toggle .reyohoho-meta');
     meta.textContent = view.text;
     meta.dataset.status = view.status;
+    meta.title = view.title || '';
     root.querySelectorAll('.reyohoho-server-option').forEach((option) => {
         const id = option.dataset.id;
         const v = id === 'auto'
-            ? { status: 'idle', text: shown && selected.id === 'auto' ? 'Сейчас ' + shown.label : 'Первый доступный' }
+            ? { status: 'idle', text: shown && selected.id === 'auto' ? 'Сейчас ' + shown.label : 'По качеству и задержке' }
             : providerCheckView(state.checks[id], state.channel);
         const optionMeta = option.querySelector('.reyohoho-meta');
         optionMeta.textContent = v.text;
         optionMeta.dataset.status = v.status;
+        optionMeta.title = v.title || '';
+        option.classList.toggle('reyohoho-in-use', !unavailable && id === current?.id && state.status === 'active');
         option.setAttribute('aria-checked', String(id === selected.id));
         option.tabIndex = id === selected.id ? 0 : -1;
     });
@@ -389,20 +615,9 @@ function updateProviderInPanels(state) {
     document.querySelectorAll('.reyohoho-proxy-settings').forEach((panel) => renderProviderSection(panel, state));
 }
 
-// Show/hide the sponsor block on a single panel. Kept in the DOM (toggled via
-// display) so an async backend response can reveal it after injection without
-// re-rendering the whole panel. Fail-closed: anything other than `true` hides.
-function applyTubernetAdState(rootEl, tubernetAdEnabled) {
-    if (!rootEl) return;
-    const sponsor = rootEl.querySelector('.reyohoho-sponsor');
-    if (sponsor) {
-        sponsor.style.display = tubernetAdEnabled === true ? '' : 'none';
-    }
-}
-
 function setPanelCompact(panel, compact) {
     const button = panel.querySelector('.reyohoho-panel-toggle');
-    const label = compact ? 'Развернуть ReYohoho' : 'Свернуть ReYohoho';
+    const label = compact ? `Развернуть ReYohoho v${VERSION}` : 'Свернуть ReYohoho';
     panel.classList.toggle('reyohoho-compact', compact);
     button.setAttribute('aria-expanded', String(!compact));
     button.setAttribute('aria-label', label);
@@ -446,33 +661,56 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
     const { onExtensionToggle, onVaftToggle, onIrcProxyToggle, onHideAudioOnlyToggle, onStableLiveToggle } = callbacks;
     const irc = getIrcProxyDisplay(extensionEnabled, ircProxy);
     const hideAudioOnlyEnabled = hideAudioOnly === true;
-    const sponsorDisplay = tubernetAdEnabled === true ? '' : 'none';
     
     const panel = document.createElement('div');
     panel.className = 'reyohoho-proxy-settings';
     panel.innerHTML = `
     <div class="reyohoho-header">
       <svg class="reyohoho-logo" viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="6" fill="#9147ff"/><path d="M8 6.3v7.4c0 .4.44.64.77.42l5.6-3.7a.5.5 0 0 0 0-.84l-5.6-3.7A.5.5 0 0 0 8 6.3z" fill="#fff"/></svg>
-      <span class="reyohoho-title">ReYohoho</span>
-      <span class="reyohoho-version">v${VERSION}</span>
+      <span class="reyohoho-brand">
+        <span class="reyohoho-title">ReYohoho</span>
+        <span class="reyohoho-version">v${VERSION}</span>
+      </span>
       <span class="reyohoho-proxy-status" data-status="${proxyStatus.status}">${getStatusText(proxyStatus.status)}</span>
+      <button type="button" class="reyohoho-help-toggle" aria-pressed="false" aria-label="Пояснения к настройкам" title="Показать пояснения к настройкам">?</button>
       <button type="button" class="reyohoho-panel-toggle">
-        <span>Развернуть ReYohoho</span>
+        <span>Развернуть ReYohoho <small class="reyohoho-version">v${VERSION}</small></span>
         <svg class="reyohoho-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
     </div>
-    <p class="reyohoho-playback-note">Через прокси плеер запрашивает только плейлисты. Видео загружается напрямую с Twitch. Если трансляция в России тормозит, обратитесь к своему провайдеру или в РКН.</p>
-    <a href="${getSponsorUrl()}" target="_blank" rel="noopener noreferrer" class="reyohoho-sponsor" style="display: ${sponsorDisplay}">
-      <span class="reyohoho-sponsor-label">Спонсор</span>
+    <div class="reyohoho-playback-note" ${callbacks.playbackNoteDismissed ? 'hidden' : ''}>
+      <span>Через прокси плеер запрашивает только плейлисты. Видео загружается напрямую с Twitch. Если трансляция в России тормозит, обратитесь к своему провайдеру или в РКН.</span>
+      <button class="reyohoho-note-dismiss" type="button" aria-label="Закрыть и больше не показывать предупреждение" title="Больше не показывать">
+        <svg class="reyohoho-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="reyohoho-promo">
+    <a href="${getSponsorUrl()}" target="_blank" rel="noopener noreferrer" class="reyohoho-sponsor" hidden>
       <span class="reyohoho-sponsor-body">
         <img class="reyohoho-sponsor-icon" src="${getSponsorIcon()}" alt="">
         <span class="reyohoho-sponsor-text">
-          <span class="reyohoho-sponsor-name">${SPONSOR_NAME}</span>
+          <span class="reyohoho-sponsor-name">${SPONSOR_NAME} <span class="reyohoho-sponsor-label">Спонсор</span></span>
           <span class="reyohoho-sponsor-desc">${SPONSOR_DESC}</span>
         </span>
         <svg class="reyohoho-sponsor-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4.5h6v6M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </span>
     </a>
+    <div class="reyohoho-promo-support" hidden>
+      <a class="reyohoho-goal" href="${BOOSTY_PAGE}" target="_blank" rel="noopener noreferrer" hidden>
+        <span class="reyohoho-goal-head">
+          <span class="reyohoho-goal-name"></span>
+          <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l8-8M5 4h7v7"/></svg>
+        </span>
+        <span class="reyohoho-goal-foot">
+          <span>Сбор на Boosty</span>
+          <span class="reyohoho-goal-sums"></span>
+          <strong class="reyohoho-goal-percent"></strong>
+        </span>
+        <progress max="100" value="0" aria-label="Прогресс сбора"></progress>
+      </a>
+      <div class="reyohoho-support-card" hidden></div>
+    </div>
+    </div>
     <div class="reyohoho-group">
       <div class="reyohoho-row">
         <span class="reyohoho-row-text">
@@ -485,9 +723,9 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         </label>
       </div>
       <div class="reyohoho-row reyohoho-server">
-        <button type="button" class="reyohoho-server-toggle" aria-expanded="false" aria-controls="reyohoho-server-list">
+        <button type="button" class="reyohoho-server-toggle" aria-expanded="false" aria-controls="reyohoho-server-picker">
           <span class="reyohoho-row-text">
-            <span class="reyohoho-row-title">Сервер</span>
+            <span class="reyohoho-row-title">Сервер плейлистов</span>
             <span class="reyohoho-server-summary">
               <span class="reyohoho-server-name"></span>
               <span class="reyohoho-meta" data-status="idle"></span>
@@ -496,12 +734,29 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
           <svg class="reyohoho-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <span class="reyohoho-server-fallback" role="status"></span>
-        <div class="reyohoho-server-list" id="reyohoho-server-list" role="radiogroup" aria-label="Сервер плейлистов" hidden>
+        <div class="reyohoho-server-picker" id="reyohoho-server-picker" hidden>
+          <div class="reyohoho-server-tools">
+            <div class="reyohoho-scan-state">
+              <strong class="reyohoho-scan-channel"></strong>
+              <span class="reyohoho-scan-progress" role="status" aria-live="polite"></span>
+            </div>
+            <button type="button" class="reyohoho-refresh" title="Заново проверить все серверы без кэша">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6v5h-5M20 11a8 8 0 1 0-1.6 6"/></svg>
+              <span>Обновить все</span>
+            </button>
+            <button type="button" class="reyohoho-server-close" aria-label="Свернуть список серверов" title="Свернуть список серверов (Esc)">
+              <span>Свернуть</span>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg>
+            </button>
+          </div>
+          <div class="reyohoho-scan-help">Авто выбирает лучшее качество для этого канала, затем скорость ответа.</div>
+        <div class="reyohoho-server-list" role="radiogroup" aria-label="Сервер плейлистов">
           <span class="reyohoho-server-group">ReYohoho</span>
           ${serverOptionsHtml(PROXY_PROVIDERS.filter((p) => !p.live))}
           <span class="reyohoho-server-group">Сторонние</span>
           ${serverOptionsHtml(PROXY_PROVIDERS.filter((p) => p.live))}
           <span class="reyohoho-server-note">Сторонним уходит только имя канала, без вашего аккаунта. Записи сторонним не уходят.</span>
+        </div>
         </div>
       </div>
       <div class="reyohoho-row">
@@ -526,7 +781,7 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       </div>
       <div class="reyohoho-row">
         <span class="reyohoho-row-text">
-          <span class="reyohoho-row-title">Стабильный эфир · экспериментально</span>
+          <span class="reyohoho-row-title">Стабильный эфир <span class="reyohoho-experiment">Эксперимент</span></span>
           <span class="reyohoho-row-desc" id="reyohoho-stable-live-desc">Не загружать незавершённые сегменты и повторять зависшие загрузки. Может увеличить задержку</span>
         </span>
         <label class="reyohoho-toggle">
@@ -547,32 +802,53 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
       </div>
     </div>
     <div class="reyohoho-diag">
-      <label class="reyohoho-row-text">Diag ID
+      <label class="reyohoho-diag-label">Diag ID
         <input class="reyohoho-diag-id" type="text" readonly spellcheck="false" value="Получение…" aria-label="Diag ID для поиска диагностических отчётов">
       </label>
-      <button type="button" class="reyohoho-diag-copy" disabled>Копировать Diag ID</button>
+      <button type="button" class="reyohoho-diag-copy" aria-label="Копировать Diag ID" disabled>Копировать</button>
       <span class="reyohoho-row-desc">При обращении в поддержку пришлите этот ID и время проблемы</span>
       <span class="reyohoho-diag-status reyohoho-row-desc" role="status"></span>
     </div>
-    <div class="reyohoho-links">
-      <a href="https://t.me/reyohoho_twitch_ext" target="_blank" rel="noopener noreferrer" class="reyohoho-tg-link">
+    <nav class="reyohoho-links" aria-label="Новости и поддержка">
+      <span class="reyohoho-support-heading">Поддержать проект</span>
+      <a href="https://t.me/reyohoho_twitch_ext" target="_blank" rel="noopener noreferrer" class="reyohoho-tg-link" title="Новости в Telegram">
         <svg class="reyohoho-tg-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>
         <span>Новости</span>
       </a>
-      <a href="https://boosty.to/sentryward/donate" target="_blank" rel="noopener noreferrer" class="reyohoho-donate-link">
-        <svg class="reyohoho-heart-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 14.2 6.9 13.2C3.1 9.8.6 7.5.6 4.7.6 2.4 2.4.6 4.7.6c1.3 0 2.5.6 3.3 1.5C8.8 1.2 10 .6 11.3.6c2.3 0 4.1 1.8 4.1 4.1 0 2.8-2.5 5.1-6.3 8.5L8 14.2z"/></svg>
-        <span>Поддержать</span>
-      </a>
-    </div>
+      ${supportLinks()}
+    </nav>
   `;
 
+    choosePromotion(panel, tubernetAdEnabled);
     setupDiagnosticId(panel, callbacks.getDiagnosticId);
+    const help = panel.querySelector('.reyohoho-help-toggle');
+    help.addEventListener('click', () => {
+        const expanded = panel.classList.toggle('reyohoho-show-help');
+        help.setAttribute('aria-pressed', String(expanded));
+        help.title = (expanded ? 'Скрыть' : 'Показать') + ' пояснения к настройкам';
+    });
+    panel.querySelector('.reyohoho-note-dismiss').addEventListener('click', () => {
+        panel.querySelector('.reyohoho-playback-note').hidden = true;
+        callbacks.onDismissPlaybackNote?.();
+        help.focus({ preventScroll: true });
+    });
+    for (const row of panel.querySelectorAll('.reyohoho-row')) {
+        const desc = row.querySelector('.reyohoho-row-desc');
+        const input = row.querySelector('input[type="checkbox"]');
+        if (!desc || !input) continue;
+        desc.id ||= input.id + '-desc';
+        input.setAttribute('aria-describedby', desc.id);
+        row.title = desc.textContent;
+    }
     setPanelCompact(panel, callbacks.panelCompact === true);
     panel.querySelector('.reyohoho-panel-toggle').addEventListener('click', () => {
         const compact = !panel.classList.contains('reyohoho-compact');
         setPanelCompact(panel, compact);
         if (callbacks.onPanelCompactChange) callbacks.onPanelCompactChange(compact);
-        if (!compact && callbacks.onPanelShown) callbacks.onPanelShown();
+        if (!compact) {
+            if (panel.dataset.promo !== 'pending') choosePromotion(panel, panel.dataset.adEnabled === 'true');
+            callbacks.onPanelShown?.();
+        }
     });
 
     // Extension toggle handler
@@ -584,35 +860,45 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
         });
     }
 
-    // Server picker: a disclosure with a radio list. The whole list is probed
-    // only when opened (not on every menu open, so 90k viewers don't keep
-    // hitting third-party servers); the server in use is probed on menu open.
+    // The full check is only requested when the list is expanded.
     const serverRoot = panel.querySelector('.reyohoho-server');
     if (serverRoot) {
         const toggleBtn = serverRoot.querySelector('.reyohoho-server-toggle');
-        const list = serverRoot.querySelector('.reyohoho-server-list');
+        const picker = serverRoot.querySelector('.reyohoho-server-picker');
+        const refresh = picker.querySelector('.reyohoho-refresh');
+        const close = picker.querySelector('.reyohoho-server-close');
+        const list = picker.querySelector('.reyohoho-server-list');
+        refresh.addEventListener('click', event => {
+            event.stopPropagation();
+            if (refresh.disabled) return;
+            callbacks.onProviderCheck?.(true);
+            if (refresh.disabled) close.focus({ preventScroll: true });
+        });
         const options = () => Array.from(list.querySelectorAll('.reyohoho-server-option'));
         const setOpen = (open) => {
-            list.hidden = !open;
+            picker.hidden = !open;
             toggleBtn.setAttribute('aria-expanded', String(open));
             if (open) {
                 if (callbacks.onProviderCheck) callbacks.onProviderCheck();
                 (list.querySelector('[aria-checked="true"]') || options()[0]).focus();
+            } else {
+                toggleBtn.focus({ preventScroll: true });
             }
         };
+        close.addEventListener('click', () => setOpen(false));
         renderProviderSection(panel, callbacks.getProviderState && callbacks.getProviderState());
-        toggleBtn.addEventListener('click', () => setOpen(list.hidden));
+        toggleBtn.addEventListener('click', () => setOpen(picker.hidden));
         list.addEventListener('click', (e) => {
             const option = e.target.closest('.reyohoho-server-option');
             if (!option) return;
             if (option.getAttribute('aria-checked') === 'true') {
                 setOpen(false);
-                toggleBtn.focus();
             } else if (callbacks.onProviderChange) {
                 callbacks.onProviderChange(option.dataset.id);
             }
         });
-        list.addEventListener('keydown', (e) => {
+        serverRoot.addEventListener('keydown', (e) => {
+            if (picker.hidden || (e.key !== 'Escape' && !list.contains(e.target))) return;
             const all = options();
             const i = all.indexOf(document.activeElement);
             let next = null;
@@ -628,7 +914,6 @@ function createSettingsPanel(extensionEnabled, vaftEnabled, proxyStatus, callbac
                 next.focus();
             } else {
                 setOpen(false);
-                toggleBtn.focus();
             }
         });
     }
@@ -697,8 +982,8 @@ function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, h
         : null;
 
     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => {
-        if (typeof tubernetAdEnabled === 'boolean') {
-            applyTubernetAdState(panel, tubernetAdEnabled);
+        if (typeof tubernetAdEnabled === 'boolean' && panel.dataset.promo === 'pending') {
+            choosePromotion(panel, tubernetAdEnabled);
         }
         const extToggle = panel.querySelector('#reyohoho-ext-toggle');
         if (extToggle && typeof extensionEnabled === 'boolean') {
@@ -765,6 +1050,18 @@ function injectIntoElement(container, extensionEnabled, vaftEnabled, proxyStatus
 
 function tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive) {
     const settingsMenu = document.querySelector('[data-a-target="player-settings-menu"]');
+    // Twitch may keep the same settings element while closing the menu.
+    const existing = settingsMenu?.querySelector('.reyohoho-proxy-settings');
+    if (existing) {
+        const hidden = !!settingsMenu.closest('[hidden], [aria-hidden="true"]');
+        if (hidden) existing.dataset.wasHidden = 'true';
+        else if (existing.dataset.wasHidden) {
+            delete existing.dataset.wasHidden;
+            choosePromotion(existing, tubernetAdEnabled);
+            if (!callbacks.panelCompact) callbacks.onPanelShown?.();
+        }
+        return false;
+    }
 
     if (settingsMenu && injectIntoElement(settingsMenu, extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxy, hideAudioOnly, tubernetAdEnabled, stableLive)) {
         console.log('[ReYohoho] Injected into player settings menu');
@@ -897,7 +1194,7 @@ function diagnosticNetworkUrl(raw) {
         const url = new URL(raw);
         if (!/^https?:$/.test(url.protocol) || url.pathname === '/api/diagnostics/reports') return null;
         if (!(url.hostname === 'twitch.tv' || url.hostname.endsWith('.twitch.tv')
-            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru')
+            || url.hostname.endsWith('.ttvnw.net') || url.hostname.endsWith('.rte.net.ru') || url.hostname === 'proxy16.eventlab.dev'
             || url.hostname.endsWith('.luminous.dev') || url.hostname.endsWith('.cdn-perfprod.com'))) return null;
         // Paths are useful for playlist/segment correlation; query strings can contain account credentials.
         return { host: url.hostname, path: url.pathname.slice(0, 400), kind: /usher\.ttvnw/.test(url.href) ? 'master'
@@ -1100,16 +1397,16 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
     let hideAudioOnlyEnabled = false;
     let stableLiveEnabled = false;
     let panelCompact = false;
+    let playbackNoteDismissed = false;
     let proxyStatus = { status: 'unknown' };
     // Tubernet sponsor block gate. Fail-closed: starts hidden and is only
     // revealed once the backend explicitly returns ad_enabled=true. A timeout,
     // network error or `false` keeps it hidden.
-    let tubernetAdEnabled = false;
+    let tubernetAdEnabled = null;
     // Playlist server picked in the panel (PROXY_PROVIDERS id) and the last
-    // health check per provider: { checking } or checkProxyProvider() + at.
+    // staged measurement for each server on this page.
     let proxyProviderId = 'auto';
     const providerChecks = {};
-    const PROVIDER_CHECK_TTL = 5 * 60 * 1000;
     let diagnostics;
     try { diagnostics = startContentDiagnostics({
         api, userscript: isUserscript, version: VERSION,
@@ -1252,9 +1549,10 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
     // Load settings
     async function loadSettings() {
         try {
-            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact', 'stableLiveEnabled']);
+            const result = await storageAdapter.get(['extensionEnabled', 'vaftEnabled', 'ircProxyEnabled', 'hideAudioOnlyEnabled', 'proxyProvider', 'panelCompact', 'playbackNoteDismissed', 'stableLiveEnabled']);
             proxyProviderId = getProxyProvider(result.proxyProvider).id;
             panelCompact = result.panelCompact === true;
+            playbackNoteDismissed = result.playbackNoteDismissed === true;
             
             if (typeof result.extensionEnabled === 'boolean') {
                 extensionEnabled = result.extensionEnabled;
@@ -1406,10 +1704,9 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
                 // Wait for the background to rebuild its rules so the reload uses them.
                 await api.runtime.sendMessage({ type: 'setProxyProvider', id: provider.id });
             } else {
-                // The userscript header reads these before the shared constants exist.
+                // The preference is shared; the live route is tab-local.
                 localStorage.setItem('reyohoho_proxy_provider', JSON.stringify(provider));
-                if (provider.base) localStorage.setItem('reyohoho_proxy_url', provider.base);
-                localStorage.setItem('reyohoho_live_url', provider.live || '');
+                userscriptRoutes.save(provider);
             }
             console.log(`[ReYohoho] Playlist server: ${provider.id}`);
             await diagnostics.flush('settings');
@@ -1419,58 +1716,167 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
         }
     }
 
-    // Channel being watched (twitch.tv/<login>), or null on other pages.
-    const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 'inventory', 'drops', 'subscriptions',
-        'wallet', 'friends', 'downloads', 'turbo', 'p', 'jobs', 'store', 'prime', 'messages', 'following', 'u', 'login', 'signup']);
-    function currentChannel() {
-        const m = location.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/|$)/i);
-        return m && !NON_CHANNEL_PATHS.has(m[1].toLowerCase()) ? m[1].toLowerCase() : null;
-    }
-
-    function twitchAuthToken() {
-        const m = document.cookie.match(/(?:^|;\s*)auth-token=([^;]+)/);
-        return m ? decodeURIComponent(m[1]) : '';
-    }
+    // The background owns network samples. Only presentation state and the
+    // current page's queue live here. Old channel callbacks cannot paint a new tab.
+    const currentChannel = () => channelFromUrl(location.href);
+    let pickerChannel = null;
+    let generation = 0, autoStarted = false, running = 0;
+    let queue = [], applyTimer, lastRecovery = 0;
+    let selectionRevision = 0;
+    let scan = null;
 
     function providerState() {
-        const url = proxyStatus.proxyUrl || (isUserscript ? localStorage.getItem('reyohoho_proxy_url') : null);
-        // Live playlists go to the third-party one when the background picked it.
-        const current = PROXY_PROVIDERS.find((p) => p.id === proxyStatus.live) || PROXY_PROVIDERS.find((p) => p.base && p.base === url);
+        const current = PROXY_PROVIDERS.find(p => p.id === proxyStatus.live)
+            || PROXY_PROVIDERS.find(p => p.base && p.base === proxyStatus.proxyUrl);
         return {
-            id: proxyProviderId,
-            checks: providerChecks,
-            currentId: current ? current.id : null,
-            status: proxyStatus.status,
-            channel: currentChannel() || PROVIDER_CHECK_CHANNEL
+            id: proxyProviderId, checks: providerChecks, currentId: current?.id || null,
+            scan, enabled: extensionEnabled,
+            status: proxyStatus.status, channel: currentChannel(), directChannel: proxyStatus.directChannel
         };
     }
 
-    // Probe providers on the stream being watched (its max quality per server),
-    // skipping fresh or running checks; repaints as each answers.
-    function checkProviders(list) {
-        const channel = currentChannel() || PROVIDER_CHECK_CHANNEL;
-        list.filter((p) => p.id !== 'auto').forEach(async (p, index) => {
-            if (index) await new Promise(resolve => setTimeout(resolve, index * 100));
-            const c = providerChecks[p.id];
-            if (c && (c.checking || (c.channel === channel && Date.now() - c.at < PROVIDER_CHECK_TTL))) return;
-            providerChecks[p.id] = { checking: true };
-            updateProviderInPanels(providerState());
-            let result = await checkProxyProvider(p, channel, twitchAuthToken());
-            // Channel offline or refused through this server: the server itself may still be fine.
-            if (!result.ok && result.code >= 400 && result.code < 500 && channel !== PROVIDER_CHECK_CHANNEL) {
-                result = { ...(await checkProxyProvider(p)), quality: null };
-            }
-            providerChecks[p.id] = { ...result, channel, at: Date.now() };
-            updateProviderInPanels(providerState());
-        });
+    function resetPicker(channel) {
+        generation++;
+        selectionRevision++;
+        clearTimeout(applyTimer);
+        pickerChannel = channel;
+        autoStarted = false;
+        scan = null;
+        queue = [];
+        for (const id of Object.keys(providerChecks)) delete providerChecks[id];
+        updateProviderInPanels(providerState());
     }
 
-    // On menu open only the server in use is probed (shows its exit country).
+    async function routeRequest(message) {
+        if (isUserscript) return userscriptRoutes.handle(message);
+        return api.runtime.sendMessage(message);
+    }
+
+    function ownChecksPending() {
+        return scan?.pending.size && PROXY_PROVIDERS.some(p => p.base && scan.pending.has(p.id));
+    }
+
+    function reconsiderRoute() {
+        if (!extensionEnabled || proxyProviderId !== 'auto' || !pickerChannel || proxyStatus.directChannel) return;
+        const { currentId } = providerState();
+        if (providerChecks[currentId]?.checking || ownChecksPending()) return;
+        // Continue in pairs on network or playlist failures. A channel refused
+        // by two independently reachable routes is likely offline.
+        const own = PROXY_PROVIDERS.filter(p => p.base);
+        const tested = own.map(p => providerChecks[p.id]).filter(Boolean);
+        if (autoStarted && tested.length >= 2 && !tested.some(c => c.ok || c.checking)
+            && tested.filter(c => c.stage === 'channel').length < 2) {
+            const next = own.filter(p => !providerChecks[p.id]).slice(0, 2);
+            if (next.length) { checkProviders(next); return; }
+        }
+        const channel = pickerChannel, epoch = generation;
+        clearTimeout(applyTimer);
+        applyTimer = setTimeout(async () => {
+            if (epoch !== generation || currentChannel() !== channel || proxyProviderId !== 'auto' || ownChecksPending()) return;
+            try {
+                const base = await routeRequest({ type: 'applyChannelAuto', channel });
+                if (epoch !== generation || currentChannel() !== channel || !extensionEnabled || proxyProviderId !== 'auto') return;
+                selectionRevision++;
+                if (PROXY_SERVERS.includes(base)) {
+                    proxyStatus = { ...proxyStatus, proxyUrl: base, live: null, status: 'active' };
+                    const winner = PROXY_PROVIDERS.find(p => p.base === base);
+                    if (winner && !providerChecks[winner.id]) checkProviders([winner]);
+                } else await fetchProxyStatus();
+                updateProviderInPanels(providerState());
+            } catch (_) { /* A closed or reloaded tab has no route to update. */ }
+        }, 80);
+    }
+
+    async function runCheck({ provider, channel, epoch, force }) {
+        try {
+            if (epoch !== generation || currentChannel() !== channel) return;
+            const result = await routeRequest({ type: 'measureProvider', id: provider.id, channel, force });
+            if (epoch !== generation || currentChannel() !== channel) return;
+            providerChecks[provider.id] = result || { ok: false, channel, stage: 'error' };
+        } catch (_) {
+            if (epoch === generation) providerChecks[provider.id] = { ok: false, channel, stage: 'error' };
+        } finally {
+            running--;
+            if (epoch === generation && currentChannel() === channel) {
+                const completed = scan?.pending.delete(provider.id) && !scan.pending.size;
+                if (completed) scan.finishedAt = Date.now();
+                updateProviderInPanels(providerState());
+                if (provider.base) reconsiderRoute();
+            }
+            pumpChecks();
+        }
+    }
+
+    function pumpChecks() {
+        while (running < 3 && queue.length) {
+            running++;
+            void runCheck(queue.shift());
+        }
+    }
+
+    function hasFreshCheck(id) {
+        const sample = providerChecks[id];
+        const now = Date.now();
+        return sample?.expires > now && sample.recheckAt > now;
+    }
+
+    function checkProviders(list, force = false) {
+        const channel = currentChannel();
+        if (channel !== pickerChannel) resetPicker(channel);
+        if (!extensionEnabled || proxyStatus.directChannel) return;
+        for (const provider of list) {
+            if (!provider || provider.id === 'auto' || providerChecks[provider.id]?.checking) continue;
+            if (!force && hasFreshCheck(provider.id)) continue;
+            providerChecks[provider.id] = { checking: true, channel };
+            queue.push({ provider, channel, epoch: generation, force });
+        }
+        updateProviderInPanels(providerState());
+        pumpChecks();
+    }
+
+    function scanProviders(manual = false) {
+        const channel = currentChannel();
+        if (channel !== pickerChannel) resetPicker(channel);
+        if (scan?.pending.size || !extensionEnabled || proxyStatus.directChannel) return;
+        const list = PROXY_PROVIDERS.filter(p => p.id !== 'auto');
+        const pending = list.filter(p => manual || !hasFreshCheck(p.id));
+        if (!pending.length) return;
+        clearTimeout(applyTimer);
+        scan = { pending: new Set(pending.map(p => p.id)), total: list.length };
+        checkProviders(pending, manual ? 'manual' : false);
+    }
+
     function checkCurrentProvider() {
-        const s = providerState();
-        const id = s.id === 'auto' ? s.currentId : s.id;
+        const state = providerState();
+        const id = state.id === 'auto' ? state.currentId : state.id;
         if (id) checkProviders([getProxyProvider(id)]);
     }
+
+    function checkChannel(recovery = false) {
+        const channel = currentChannel();
+        if (channel !== pickerChannel) resetPicker(channel);
+        if (!channel || !extensionEnabled || proxyProviderId !== 'auto' || proxyStatus.directChannel
+            || proxyStatus.status !== 'active' || (autoStarted && !recovery)) return;
+        const current = PROXY_PROVIDERS.find(p => p.base && p.base === proxyStatus.proxyUrl);
+        if (!current || proxyStatus.live) return;
+        autoStarted = true;
+        const spare = PROXY_PROVIDERS.find(p => p.base && p !== current && p.base === proxyStatus.suggested)
+            || PROXY_PROVIDERS.find(p => p.base && p !== current && p.base !== DDG_RELAY);
+        checkProviders([current, spare], recovery);
+    }
+
+    // Only the player's existing recovery signal triggers an out-of-cycle
+    // check. Do not equate every buffering event with a failed proxy.
+    window.addEventListener('rte-diagnostic', event => {
+        if (proxyProviderId !== 'auto' || typeof event.detail !== 'string'
+            || !event.detail.includes('recovery.reload') || Date.now() - lastRecovery < 30000) return;
+        try {
+            const entry = JSON.parse(event.detail);
+            if (entry.type !== 'recovery.reload' || entry.data?.source !== 'watchdog') return;
+            lastRecovery = Date.now();
+            checkChannel(true);
+        } catch (_) {}
+    });
 
     // Save IRC proxy state. No reload needed: the wrapper picks up the
     // new flag on the next WebSocket construction, and we drop the
@@ -1529,8 +1935,25 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
         return available;
     }
 
+    function setPlaybackNoteDismissed(hidden) {
+        playbackNoteDismissed = hidden;
+        document.querySelectorAll('.reyohoho-playback-note').forEach(note => { note.hidden = hidden; });
+    }
+
+    if (isUserscript) {
+        window.addEventListener('storage', event => {
+            if (event.key === 'reyohoho_playbackNoteDismissed') setPlaybackNoteDismissed(event.newValue === 'true');
+        });
+    }
+
     // UI Callbacks
     const callbacks = {
+        get playbackNoteDismissed() { return playbackNoteDismissed; },
+        async onDismissPlaybackNote() {
+            setPlaybackNoteDismissed(true);
+            try { await storageAdapter.set({ playbackNoteDismissed: true }); }
+            catch (_) { console.warn('[ReYohoho] Could not save the dismissed playback notice'); }
+        },
         get panelCompact() { return panelCompact; },
         onPanelCompactChange(compact) {
             panelCompact = compact;
@@ -1542,7 +1965,7 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
         onIrcProxyToggle: saveIrcProxyEnabled,
         onHideAudioOnlyToggle: saveHideAudioOnlyEnabled,
         onProviderChange: saveProxyProvider,
-        onProviderCheck: () => checkProviders(PROXY_PROVIDERS),
+        onProviderCheck: scanProviders,
         onPanelShown: checkCurrentProvider,
         getDiagnosticId: () => diagnostics.getId?.(),
         getProviderState: providerState
@@ -1550,6 +1973,7 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
 
     function publishProxyCheck() {
         let check = proxyStatus.check;
+        if (check?.proxy && proxyStatus.proxyUrl && check.proxy !== proxyStatus.proxyUrl) return;
         if (proxyStatus.status === 'disabled') {
             check = { ...check, attempt: check?.attempt || createDiagnosticId(), observe: true, status: 'disabled', at: Date.now() };
         }
@@ -1560,40 +1984,20 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
 
     // Get proxy status from background script (extensions)
     async function fetchProxyStatus() {
-        if (!isExtension || !api) {
-            // For userscript, check localStorage
-            if (!extensionEnabled) {
-                proxyStatus = { status: 'disabled', check: globalThis.__rteDiagnostics?.proxyCheck || null };
-                publishProxyCheck();
-                return;
-            }
-            
-            // Route the header's findBestProxy left: '' = none (Twitch directly), null = not checked yet.
-            const proxyUrl = localStorage.getItem('reyohoho_proxy_url');
-            const liveUrl = localStorage.getItem('reyohoho_live_url');
-            const live = PROXY_PROVIDERS.find((p) => p.live && p.live === liveUrl);
-            if (proxyUrl === null) {
-                proxyStatus = { status: 'checking' };
-            } else {
-                proxyStatus = { status: proxyUrl || live ? 'active' : 'direct', live: live ? live.id : null,
-                    check: globalThis.__rteDiagnostics?.proxyCheck || null };
-                publishProxyCheck();
-            }
-            return;
-        }
-        
+        const channel = currentChannel(), revision = selectionRevision;
         try {
-            const response = await api.runtime.sendMessage({ type: 'getProxyStatus' });
-            if (response) {
-                proxyStatus = { status: response.status || 'unknown', ...response };
-                publishProxyCheck();
-            }
-        } catch (e) {
-            // Extension context may not be available
-            proxyStatus = { status: 'unknown' };
+            const response = isUserscript ? userscriptRoutes.status(channel)
+                : await api.runtime.sendMessage({ type: 'getProxyStatus', channel });
+            if (channel !== currentChannel() || revision !== selectionRevision) return;
+            if (response?.accountRevision != null && proxyStatus.accountRevision != null
+                && response.accountRevision !== proxyStatus.accountRevision) resetPicker(channel);
+            proxyStatus = { status: 'unknown', ...response };
+            publishProxyCheck();
+            checkChannel();
+        } catch (_) {
+            if (revision === selectionRevision) proxyStatus = { status: 'unknown' };
         }
     }
-
 
     // Build the snapshot of IRC-proxy state that the UI panel renders.
     function ircProxyState() {
@@ -1624,7 +2028,18 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
         startObserver(getCurrentUIState);
         
         // Periodic check
-        setInterval(() => {
+        setInterval(async () => {
+            const channel = currentChannel();
+            if (channel !== pickerChannel) {
+                resetPicker(channel);
+                if (isUserscript) userscriptRoutes.leave();
+                await fetchProxyStatus();
+                if (channel === currentChannel() && document.querySelector('.reyohoho-server-picker:not([hidden])')) {
+                    scanProviders();
+                }
+            } else if (channel && !autoStarted && proxyProviderId === 'auto' && proxyStatus.status === 'checking') {
+                void fetchProxyStatus();
+            }
             tryInjectSettings(extensionEnabled, vaftEnabled, proxyStatus, callbacks, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
         }, 500);
         
@@ -1667,12 +2082,20 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
     if (isExtension && api && api.storage && api.storage.onChanged) {
         api.storage.onChanged.addListener((changes, namespace) => {
             if (namespace === 'local') {
+                if (changes.proxyProvider) {
+                    proxyProviderId = getProxyProvider(changes.proxyProvider.newValue).id;
+                    resetPicker(currentChannel());
+                }
+                if (changes.playbackNoteDismissed) {
+                    setPlaybackNoteDismissed(changes.playbackNoteDismissed.newValue === true);
+                }
                 if (changes.panelCompact) {
                     panelCompact = changes.panelCompact.newValue === true;
                     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => setPanelCompact(panel, panelCompact));
                 }
                 if (changes.extensionEnabled) {
                     extensionEnabled = changes.extensionEnabled.newValue !== false;
+                    resetPicker(currentChannel());
                     saveExtensionToLocalStorage(extensionEnabled);
                     updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxyState(), hideAudioOnlyEnabled, tubernetAdEnabled, stableLiveEnabled);
                 }

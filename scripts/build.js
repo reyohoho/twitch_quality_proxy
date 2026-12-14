@@ -176,6 +176,14 @@ function writeManifestWithVersion(srcPath, destPath) {
     writeFile(destPath, JSON.stringify(manifest, null, 2) + '\n');
 }
 
+function buildPanel() {
+    return ['support.js', 'ui-panel.js'].map(file => readFile(path.join(SRC_DIR, 'core', file))).join('\n');
+}
+
+function buildRouteChecks() {
+    return ['proxy-checker.js', 'route-health.js'].map(file => readFile(path.join(SRC_DIR, 'core', file))).join('\n');
+}
+
 // Build Firefox extension
 function buildFirefox() {
     console.log(`Building Firefox extension (v${PKG_VERSION})...`);
@@ -194,11 +202,12 @@ function buildFirefox() {
     
     // Inline constants
     const constantsContent = readConstants();
-    backgroundContent = backgroundContent.replace('// @build-include ../core/constants.js', constantsContent);
+    backgroundContent = backgroundContent.replace('// @build-include ../core/constants.js', () => constantsContent);
     
     // Inline proxy checker
-    const proxyCheckerContent = readFile(path.join(SRC_DIR, 'core', 'proxy-checker.js'));
-    backgroundContent = backgroundContent.replace('// @build-include ../core/proxy-checker.js', proxyCheckerContent);
+    const proxyCheckerContent = buildRouteChecks();
+    backgroundContent = backgroundContent.replace('// @build-include ../core/proxy-checker.js', () =>
+        proxyCheckerContent + '\n' + readFile(path.join(SRC_DIR, 'core', 'tab-routes.js')));
     
     backgroundContent = bundleDiagnostics(backgroundContent, true);
     writeFile(path.join(firefoxDir, 'background.js'), removeModuleExports(backgroundContent));
@@ -208,12 +217,12 @@ function buildFirefox() {
     
     // Inline all core modules
     const constants = readConstants();
-    let uiPanel = readFile(path.join(SRC_DIR, 'core', 'ui-panel.js'));
+    let uiPanel = buildPanel();
     uiPanel = processVaftTestButton(uiPanel, VAFT_TEST_BUTTON_ENABLED);
     
     contentContent = contentContent
         .replace('// @build-include core/constants.js', constants)
-        .replace('// @build-include core/ui-panel.js', uiPanel);
+        .replace('// @build-include core/ui-panel.js', () => uiPanel);
     
     // For Firefox: use inline script injection
     const vaftForInjection = prepareVaftForInjection();
@@ -271,11 +280,12 @@ function buildChromium() {
     
     // Inline constants
     const constantsContent = readConstants();
-    backgroundContent = backgroundContent.replace('// @build-include ../core/constants.js', constantsContent);
+    backgroundContent = backgroundContent.replace('// @build-include ../core/constants.js', () => constantsContent);
     
     // Inline proxy checker
-    const proxyCheckerContent = readFile(path.join(SRC_DIR, 'core', 'proxy-checker.js'));
-    backgroundContent = backgroundContent.replace('// @build-include ../core/proxy-checker.js', proxyCheckerContent);
+    const proxyCheckerContent = buildRouteChecks();
+    backgroundContent = backgroundContent.replace('// @build-include ../core/proxy-checker.js', () =>
+        proxyCheckerContent + '\n' + readFile(path.join(SRC_DIR, 'core', 'tab-routes.js')));
     
     // Remove module exports
     backgroundContent = removeModuleExports(backgroundContent);
@@ -317,12 +327,12 @@ ${vaftCode}
     
     // Inline all core modules
     const constants = readConstants();
-    let uiPanel = readFile(path.join(SRC_DIR, 'core', 'ui-panel.js'));
+    let uiPanel = buildPanel();
     uiPanel = processVaftTestButton(uiPanel, VAFT_TEST_BUTTON_ENABLED);
     
     contentContent = contentContent
         .replace('// @build-include core/constants.js', constants)
-        .replace('// @build-include core/ui-panel.js', uiPanel);
+        .replace('// @build-include core/ui-panel.js', () => uiPanel);
 
     // For Chromium: vaft.js is registered as a MAIN-world content_script in
     // the manifest, so it loads synchronously at document_start before any
@@ -372,8 +382,9 @@ function buildUserscript() {
         /^(\/\/\s*@version\s+).*$/m,
         `$1${PKG_VERSION}`
     );
-    header = header.replace('// ==/UserScript==', '// ==/UserScript==\n\n' + buildDiagnosticPage(true));
-    let userscript = header;
+    // The early Worker hook also needs the shared proxy pool and channel loader.
+    let userscript = header.replace('// ==/UserScript==', () =>
+        '// ==/UserScript==\n\n' + buildDiagnosticPage(true) + '\n' + readConstants() + '\n');
     userscript += '\n\n';
 
     // Inline IRC WS proxy. Userscripts with @grant none run in the page's
@@ -402,16 +413,13 @@ function buildUserscript() {
 
 `;
     
-    // Add constants
-    userscript += readConstants();
-    userscript += '\n\n';
 
     // Route checks shared with the backgrounds (the header's findBestProxy uses them)
-    userscript += readFile(path.join(SRC_DIR, 'core', 'proxy-checker.js'));
+    userscript += buildRouteChecks();
     userscript += '\n\n';
     
     // Add UI Panel
-    let uiPanelCode = readFile(path.join(SRC_DIR, 'core', 'ui-panel.js'));
+    let uiPanelCode = buildPanel();
     uiPanelCode = processVaftTestButton(uiPanelCode, VAFT_TEST_BUTTON_ENABLED);
     userscript += uiPanelCode;
     userscript += '\n\n';
