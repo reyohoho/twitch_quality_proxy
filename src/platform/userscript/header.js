@@ -6,6 +6,7 @@
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
 // @match        https://twitch.tv/*
+// @match        https://player.twitch.tv/*
 // @grant        none
 // @run-at       document-start
 // @updateURL    https://github.com/reyohoho/twitch_quality_proxy/raw/refs/heads/universal/dist/userscript/reyohoho-twitch.user.js

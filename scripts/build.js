@@ -382,9 +382,14 @@ function buildUserscript() {
         /^(\/\/\s*@version\s+).*$/m,
         `$1${PKG_VERSION}`
     );
-    // The early Worker hook also needs the shared proxy pool and channel loader.
+    // Skip embedded players (including sidebar previews) before diagnostics or proxy checks start.
     let userscript = header.replace('// ==/UserScript==', () =>
-        '// ==/UserScript==\n\n' + buildDiagnosticPage(true) + '\n' + readConstants() + '\n');
+        `// ==/UserScript==
+
+(function () {
+    if (location.hostname === 'player.twitch.tv' && window.self !== window.top) return;
+
+` + buildDiagnosticPage(true) + '\n' + readConstants() + '\n');
     userscript += '\n\n';
 
     // Inline IRC WS proxy. Userscripts with @grant none run in the page's
@@ -443,7 +448,7 @@ function buildUserscript() {
     const userscriptVaftInjection = `script.textContent = \`${escapedVaft}\`;`;
     mainScript = mainScript.replace('// @build-vaft-injection', userscriptVaftInjection);
     
-    userscript += mainScript;
+    userscript += mainScript + '\n})();\n';
     
     // Remove module exports
     userscript = removeModuleExports(userscript);

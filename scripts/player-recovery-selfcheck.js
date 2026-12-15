@@ -684,6 +684,38 @@ const clean = vaftSource.replace(bridge + '\n', '')
 assert.strictEqual(sync.applyPlayerRecoveryPatches(clean), vaftSource);
 assert(!vaftSource.includes('reyohohoStallWatchdog'));
 assert(!syncSource.includes('STALL_WATCHDOG'));
+
+// The same player URL is used in a separate window and in sidebar previews.
+{
+    const userscript = read('dist/userscript/reyohoho-twitch.user.js');
+    assert.match(userscript, /^\/\/ @match\s+https:\/\/player\.twitch\.tv\/\*$/m);
+    const frame = { location: new URL('https://player.twitch.tv/?channel=alpha'), window: { self: {}, top: {} } };
+    vm.runInNewContext(userscript, frame);
+    assert(!frame.__rteDiagnosticHooks && !frame.window.__REYOHOHO_USERSCRIPT__, 'no hooks in player iframes');
+}
+{
+    let callback, observers = 0, injections = 0;
+    const context = vm.createContext({
+        isUserscript: true, vaftEnabled: true, vaftInitialized: false, vaftRootObserver: null,
+        document: { createElement: () => ({ remove() {} }) },
+        MutationObserver: class {
+            constructor(fn) { callback = fn; }
+            observe() { observers++; }
+            disconnect() { observers--; }
+        }
+    });
+    vm.runInContext(extractFunction(read('src/content.js'), 'injectVAFT'), context);
+    context.injectVAFT();
+    context.injectVAFT();
+    assert.strictEqual(observers, 1, 'document-start and settings load share one observer');
+    callback(); // doctype only
+    context.document.documentElement = { appendChild() { injections++; } };
+    callback();
+    context.injectVAFT();
+    assert.strictEqual(injections, 1, 'inject once as soon as the root is available');
+    assert.strictEqual(observers, 0);
+}
+
 // Exercise the real content settings loader and storage-event handler.
 async function checkSettingsMirrors() {
     const content = read('src/content.js');

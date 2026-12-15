@@ -67,6 +67,13 @@ const P4 = 'https://proxy4.rte.net.ru/', P7 = 'https://proxy7.rte.net.ru/';
         assert.equal(ctx.test.channelFromUrl(sender(1,channel).url),null);
     }
     assert.equal(ctx.test.channelFromUrl(sender(1,'popout/ALPHA').url),'alpha');
+    const player = 'https://player.twitch.tv/?parent=twitch.tv&player=popout&';
+    assert.equal(ctx.test.channelFromUrl(player + 'channel=Alpha_1&muted=true'), 'alpha_1');
+    for (const query of ['video=v123', 'collection=abc', 'channel=', 'channel=bad%2Fname', 'channel=' + 'a'.repeat(26)]) {
+        assert.equal(ctx.test.channelFromUrl(player + query), null);
+    }
+    assert.equal(ctx.test.channelFromUrl('https://www.twitch.tv/alpha?channel=bravo'), 'alpha');
+    assert.equal(ctx.test.channelFromUrl('https://id.twitch.tv/?channel=bravo'), null);
     const [a4,b4,a7,b7,repeat] = await Promise.all([
         measure(1,'alpha','proxy4'),measure(2,'bravo','proxy4'),measure(1,'alpha','proxy7'),
         measure(2,'bravo','proxy7'),measure(3,'alpha','proxy4')

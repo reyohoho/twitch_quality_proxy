@@ -1,16 +1,20 @@
 // ==UserScript==
 // @name         ReYohoho Twitch Proxy + VAFT
 // @namespace    https://github.com/reyohoho
-// @version      2.8.19
+// @version      2.8.20
 // @description  Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
 // @match        https://twitch.tv/*
+// @match        https://player.twitch.tv/*
 // @grant        none
 // @run-at       document-start
 // @updateURL    https://github.com/reyohoho/twitch_quality_proxy/raw/refs/heads/universal/dist/userscript/reyohoho-twitch.user.js
 // @downloadURL  https://github.com/reyohoho/twitch_quality_proxy/raw/refs/heads/universal/dist/userscript/reyohoho-twitch.user.js
 // ==/UserScript==
+
+(function () {
+    if (location.hostname === 'player.twitch.tv' && window.self !== window.top) return;
 
 function createDiagnosticId() {
     if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -470,14 +474,14 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', true);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: 'userscript' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.20', platform: 'userscript' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
 
 // ============================================
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.19';
+const VERSION = '2.8.20';
 // Distinct networks first. The protected EventLab relay terminates TLS at DDG.
 // It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
 const DDG_RELAY = 'https://proxy16.eventlab.dev/';
@@ -772,6 +776,10 @@ const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 
 function channelFromUrl(url) {
     try {
         const page = new URL(url);
+        if (page.hostname === 'player.twitch.tv') {
+            const channel = page.searchParams.get('channel') || '';
+            return /^[a-z0-9_]{2,25}$/i.test(channel) ? channel.toLowerCase() : null;
+        }
         if (!['www.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(page.hostname)) return null;
         const match = page.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/(?:chat|stream-manager))?\/?$/i);
         const login = match?.[1].toLowerCase();
@@ -4446,6 +4454,7 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
     let extensionEnabled = true;
     let vaftEnabled = false;
     let vaftInitialized = false;
+    let vaftRootObserver = null;
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
@@ -4569,7 +4578,20 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
 
     // Inject VAFT into page context
     function injectVAFT() {
-        if (vaftInitialized) return;
+        if (vaftInitialized || vaftRootObserver) return;
+
+        // A userscript can run before <html> exists. Waiting for DOMContentLoaded
+        // would miss the player's first Worker.
+        if (isUserscript && !document.documentElement) {
+            vaftRootObserver = new MutationObserver(() => {
+                if (!document.documentElement) return;
+                vaftRootObserver.disconnect();
+                vaftRootObserver = null;
+                if (vaftEnabled) injectVAFT();
+            });
+            vaftRootObserver.observe(document, { childList: true });
+            return;
+        }
         
         try {
             const script = document.createElement('script');
@@ -8624,4 +8646,6 @@ function createMediaSequencer(log) {
     }
 
     init();
+})();
+
 })();

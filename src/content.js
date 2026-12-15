@@ -35,6 +35,7 @@
     let extensionEnabled = true;
     let vaftEnabled = false;
     let vaftInitialized = false;
+    let vaftRootObserver = null;
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
@@ -158,7 +159,20 @@
 
     // Inject VAFT into page context
     function injectVAFT() {
-        if (vaftInitialized) return;
+        if (vaftInitialized || vaftRootObserver) return;
+
+        // A userscript can run before <html> exists. Waiting for DOMContentLoaded
+        // would miss the player's first Worker.
+        if (isUserscript && !document.documentElement) {
+            vaftRootObserver = new MutationObserver(() => {
+                if (!document.documentElement) return;
+                vaftRootObserver.disconnect();
+                vaftRootObserver = null;
+                if (vaftEnabled) injectVAFT();
+            });
+            vaftRootObserver.observe(document, { childList: true });
+            return;
+        }
         
         try {
             const script = document.createElement('script');
