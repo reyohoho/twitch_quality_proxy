@@ -10,7 +10,7 @@ const HEAD = '#EXTM3U\n#EXT-X-TWITCH-LIVE-SEQUENCE:100\n#EXT-X-MEDIA-SEQUENCE:10
 const LIVE = HEAD + '#EXTINF:2.000,live\nseg.ts?sig=keep\n#EXT-X-TWITCH-PREFETCH:next.ts\n#EXT-X-TWITCH-PREFETCH-DISCONTINUITY\n';
 const tick = async () => { for (let i = 0; i < 8; i++) await new Promise(setImmediate); };
 
-function setup(handler, playlistText = LIVE) {
+function setup(handler, playlistText = LIVE, recovery = {}) {
     let now = 0, next = 0;
     const timers = new Map(), calls = [];
     const context = vm.createContext({
@@ -30,7 +30,7 @@ function setup(handler, playlistText = LIVE) {
             return Promise.resolve(response);
         }
         return handler(request, calls.filter(r => r.url === request.url).length);
-    });
+    }, recovery);
     return {
         fetch, calls, timers,
         async seed() { await (await fetch(PLAYLIST)).text(); calls.length = 0; },
@@ -277,6 +277,26 @@ const watchdog = setTimeout(() => { console.error('Unfinished selfcheck: ' + sta
         assert.strictEqual(t.calls[0].signal.aborted, false);
         await primary.arrayBuffer();
         assert.strictEqual(t.timers.size, 0);
+    }
+    {
+        stage = 'a master fetched during recovery registers markerless variants';
+        const master = 'https://usher.ttvnw.net/api/v2/channel/hls/channel.m3u8';
+        const variant = 'https://video-weaver.test.ttvnw.net/variant.m3u8';
+        const t = setup(async r => new Response(r.url === master
+            ? '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n' + variant + '\n'
+            : '#EXTM3U\n#EXTINF:2,live\nseg.ts\n#EXT-X-TWITCH-PREFETCH:next.ts\n'), null, { until: 45000 });
+        await (await t.fetch(master)).text();
+        await t.advance(44999);
+        assert((await (await t.fetch(variant)).text()).includes('PREFETCH'));
+        await t.advance(1);
+        assert(!(await (await t.fetch(variant)).text()).includes('PREFETCH'));
+        const segment = t.fetch('https://video-weaver.test.ttvnw.net/seg.ts');
+        assert(t.timers.size > 0, 'monitor the next segment without another master');
+        await (await segment).text();
+        await t.advance(16000);
+        assert(!(await (await t.fetch(variant)).text()).includes('PREFETCH'), 'active variant survives master expiry');
+        await t.advance(60001);
+        assert((await (await t.fetch(variant)).text()).includes('PREFETCH'), 'inactive variant still expires');
     }
     {
         stage = 'master registers live variant without proprietary markers';

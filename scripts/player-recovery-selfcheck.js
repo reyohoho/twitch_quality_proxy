@@ -30,7 +30,7 @@ class Events {
     }
     removeEventListener(name, callback) { this.listeners.get(name)?.delete(callback); }
     emit(name, target = this, extra = {}) {
-        for (const callback of [...(this.listeners.get(name) || [])]) callback({ target, ...extra });
+        for (const callback of [...(this.listeners.get(name) || [])]) callback({ type: name, target, ...extra });
     }
 }
 function harness(options = {}) {
@@ -100,7 +100,7 @@ function harness(options = {}) {
         __rteDiagnostics: { record(type, data) { diagnosticEvents.push({ type, data }); } },
         console: { log() {}, warn: (...args) => warnings.push(args) }, document, localStorage,
         getComputedStyle: element => ({ visibility: element.visibility || 'visible' }),
-        navigator: { onLine: true },
+        navigator: { onLine: true }, URLSearchParams,
         location: { pathname: '/channel', hostname: 'www.twitch.tv', ...options.location },
         frameElement: options.nested ? {} : null,
         Date: { now: () => now },
@@ -163,7 +163,7 @@ function harness(options = {}) {
 }
 
 // The old player accepts play() while its replacement is still coming up paused.
-function stalledStartup() {
+function stalledStartup(delay = 0, readyState = 1) {
     const h = harness();
     h.attachVaft();
     Object.assign(h.video, { currentTime: 0, end: 0, readyState: 1, videoWidth: 0, videoHeight: 0 });
@@ -172,10 +172,98 @@ function stalledStartup() {
     h.ctx.__reyohohoPlayerRecovery.bypassStableLive = () => { bypass++; };
     h.advance(19000);
     assert.strictEqual(h.reloads.length, 1);
-    const next = Object.assign(new Events(), h.video, { listeners: new Map(), paused: true });
+    h.advance(delay);
+    const next = Object.assign(new Events(), h.video, { listeners: new Map(), paused: true, readyState });
     const current = { ...h.player, getHTMLVideoElement: () => next, play() { resumes++; } };
     h.ctx.__reyohohoPlayerRecovery.vaft.getPlayerAndState = () => ({ player: current, state: h.state });
     return { h, next, bypass, resumes: () => resumes };
+}
+for (const ready of [1, 2, 3]) for (const delay of [999, 1001, 1999, 2001, 7999, 8001]) {
+    const { h, resumes } = stalledStartup(delay, ready);
+    h.advance(10000);
+    assert.equal(resumes(), delay < 8000 ? 1 : 0, 'replacement after ' + delay + 'ms, readyState ' + ready);
+}
+{
+    const h = harness({ location: { hostname: 'player.twitch.tv', pathname: '/', search: '?channel=Alpha' } });
+    const recovery = h.ctx.__reyohohoPlayerRecovery;
+    h.normally();
+    assert.equal(recovery.channelKey(), 'alpha');
+    let cleared = false;
+    recovery.resetStableLive = () => { cleared = true; };
+    h.ctx.location.search = '?channel=beta';
+    h.advance(1000);
+    assert(cleared, 'standalone player navigation resets the bypass');
+}
+{
+    // Twitch can rebuild its media source but keep the same HTMLVideoElement.
+    const h = harness();
+    h.normally(); h.advance(9000);
+    Object.assign(h.video, { paused: true, readyState: 1, currentTime: 0, end: 0 });
+    h.video.emit('pause'); h.video.emit('emptied'); h.video.emit('loadstart');
+    h.advance(1999);
+    assert(h.video.paused);
+    h.advance(1);
+    assert(!h.video.paused, 'allow the one retry on the same element after loadstart');
+}
+{
+    const { h } = stalledStartup();
+    let cleared = false;
+    h.ctx.__reyohohoPlayerRecovery.resetStableLive = () => { cleared = true; };
+    h.ctx.location.pathname = '/other';
+    h.state.props.content.type = 'vod';
+    h.advance(1000);
+    assert(cleared, 'clear bypass on navigation even while live player is missing');
+}
+{
+    const { h, resumes } = stalledStartup();
+    const bridge = h.ctx.__reyohohoPlayerRecovery.vaft;
+    const replacement = bridge.getPlayerAndState;
+    bridge.getPlayerAndState = () => ({ player: h.player, state: h.state });
+    h.player.pause();
+    h.advance(3000);
+    bridge.getPlayerAndState = replacement;
+    h.advance(9000);
+    assert.equal(resumes(), 1, 'a stale video cannot use up the replacement retry');
+}
+for (const vaft of [false, true]) for (const delay of [100, 1999, 2000, 2001]) {
+    const h = harness();
+    if (vaft) h.attachVaft();
+    h.normally(); h.advance(9000); h.advance(delay);
+    h.ctx.document.emit('pointerdown', h.video);
+    h.player.pause();
+    h.advance(30000);
+    assert(h.video.paused, 'respect a manual pause even after the reload cooldown');
+    assert.equal(h.reloads.length, 1, 'no second watchdog reset at ' + delay + 'ms');
+    if (vaft) assert.equal(h.ctx.playerBufferState.userPauseIntent, true);
+    h.player.play(); h.normally();
+    if (vaft) assert.equal(h.ctx.playerBufferState.userPauseIntent, false);
+}
+const playButton = { tagName: 'BUTTON', closest: s => s.includes('player-play-pause-button') ? playButton : null };
+for (const action of ['Enter', 'NumpadEnter', 'click', 'overlay', 'Space', 'KeyK', 'MediaPause']) {
+    const { h, next, resumes } = stalledStartup();
+    next.paused = false;
+    h.advance(1100);
+    if (action === 'overlay') h.ctx.document.emit('click', { matches: s => s.includes('player-overlay-click-handler') });
+    else if (action === 'click') h.ctx.document.emit('click', playButton);
+    else h.ctx.document.emit('keydown', playButton, { code: action });
+    next.paused = true; next.emit('pause');
+    h.advance(30000);
+    assert.equal(resumes(), 0, action + ' must preserve a manual pause during startup');
+    assert(h.ctx.playerBufferState.userPauseIntent);
+}
+for (const [name, type, target, code] of [
+    ['chat', 'keydown', { isContentEditable: true }, 'Space'],
+    ['text input', 'keydown', { tagName: 'INPUT' }, 'KeyK'],
+    ['textarea', 'keydown', { tagName: 'TEXTAREA' }, 'Space'],
+    ['settings', 'keydown', { tagName: 'BUTTON' }, 'Space'],
+    ['volume', 'pointerdown', { tagName: 'INPUT', closest: s => s.includes('.video-player') ? {} : null }],
+    ['settings', 'pointerdown', { tagName: 'BUTTON', closest: s => s.includes('.video-player') ? {} : null }]
+]) {
+    const { h, resumes } = stalledStartup();
+    h.advance(1000);
+    h.ctx.document.emit(type, target, { code });
+    h.advance(9000);
+    assert.equal(resumes(), 1, name + ' must not cancel recovery');
 }
 {
     const { h, next, resumes, bypass } = stalledStartup();

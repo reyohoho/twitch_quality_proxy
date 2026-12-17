@@ -97,8 +97,10 @@ function createStableLiveFetch(realFetch, recovery = {}) {
             }
             return response;
         }
-        const isLive = fresh(variants, url.href) || /^#EXT-X-TWITCH-(?:LIVE-SEQUENCE|ELAPSED-SECS):/m.test(text);
-        if (!isLive || !text.includes('#EXTINF:') || text.includes('#EXT-X-BYTERANGE:')) return response;
+        const known = fresh(variants, url.href);
+        if ((!known && !/^#EXT-X-TWITCH-(?:LIVE-SEQUENCE|ELAPSED-SECS):/m.test(text))
+            || !text.includes('#EXTINF:') || text.includes('#EXT-X-BYTERANGE:')) return response;
+        if (known) remember(variants, url.href, 64);
         for (let i = 0; i < lines.length; i++) {
             if (!lines[i].startsWith('#EXTINF:')) continue;
             let j = i + 1;
@@ -223,13 +225,16 @@ function createStableLiveFetch(realFetch, recovery = {}) {
     }
 
     return function stableLiveFetch(input, init) {
-        if (recovery.until > Date.now()) return realFetch(input, init);
         let request, url, method;
         try {
             method = ((init && init.method) || (input instanceof Request && input.method) || 'GET').toUpperCase();
             if (method === 'GET') url = new URL(input instanceof Request ? input.url : input);
         } catch (_) { return realFetch(input, init); }
         if (method !== 'GET' || !cdn(url)) return realFetch(input, init);
+        // Even while bypassed, learn the variant URLs from the unchanged master.
+        // Otherwise markerless live playlists stay unrecognised after recovery.
+        const master = liveMaster(url);
+        if (!master && recovery.until > Date.now()) return realFetch(input, init);
         try { request = new Request(input, init); }
         catch (_) { return realFetch(input, init); }
         if (request.method !== 'GET' || !cdn(url) || request.signal.aborted || request.headers.has('range')) return realFetch(input, init);
@@ -238,7 +243,7 @@ function createStableLiveFetch(realFetch, recovery = {}) {
                 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') return loadSegment(request);
             return realFetch(input, init);
         }
-        if (typeof ReadableStream !== 'undefined' && (liveMaster(url) || fresh(variants, url.href)
+        if (typeof ReadableStream !== 'undefined' && (master || fresh(variants, url.href)
             || /\.m3u8$/.test(url.pathname) || (/\/playlist\//.test(url.pathname)
                 && !/\.(?:ts|mp4|m4s|aac|vtt)$/.test(url.pathname)))) return playlist(request, url);
         return realFetch(input, init);
@@ -280,18 +285,30 @@ function createWorkerScriptURL(source, prefix) {
     window.__reyohohoStableLive = true;
     // Let one failed startup try Twitch's own prefetch and segment reads.
     // Keep routing, VAFT and the saved Stable Live preference unchanged.
-    const recovery = { until: 0 };
+    const playerRecovery = window.__reyohohoPlayerRecovery;
+    let until = 0, channel = null;
+    const recovery = {
+        get until() {
+            // A fetch or Worker can arrive before the watchdog's next tick.
+            if (until && (until <= Date.now() || channel !== playerRecovery.channelKey())) setBypass(0);
+            return until;
+        }
+    };
     const workers = new Set();
+    function setBypass(deadline) {
+        if (!deadline && !until) return;
+        until = deadline;
+        channel = until ? playerRecovery.channelKey() : null;
+        for (const ref of workers) {
+            const worker = ref.deref();
+            if (!worker) { workers.delete(ref); continue; }
+            try { worker.postMessage({ type: 'reyohoho-stable-recovery', until }); } catch (_) {}
+        }
+    }
     window.fetch = createStableLiveFetch(window.fetch.bind(window), recovery);
-    if (window.__reyohohoPlayerRecovery) {
-        window.__reyohohoPlayerRecovery.bypassStableLive = () => {
-            recovery.until = Date.now() + 45000;
-            for (const ref of workers) {
-                const worker = ref.deref();
-                if (!worker) { workers.delete(ref); continue; }
-                try { worker.postMessage({ type: 'reyohoho-stable-recovery', until: recovery.until }); } catch (_) {}
-            }
-        };
+    if (playerRecovery) {
+        playerRecovery.bypassStableLive = () => setBypass(Date.now() + 45000);
+        playerRecovery.resetStableLive = () => setBypass(0);
     }
     const OriginalWorker = window.Worker;
     if (!OriginalWorker) return;

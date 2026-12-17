@@ -31,7 +31,9 @@
         if (initial >= 5) initialSeconds = initial;
     } catch (_) {}
     const COOLDOWN_MS = 15000;
+    const RESUME_MS = 8000;
     const recovery = window.__reyohohoPlayerRecovery = {
+        channelKey,
         lastReloadAt: 0,
         ignorePauseUntil: 0,
         vaft: null,
@@ -50,6 +52,7 @@
                 const video = context().video;
                 pendingRecovery = { source, attempt: ++recoveryAttempt, at: Date.now(), channel: channelKey(), video,
                     time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0,
+                    originalVideo: hardReload ? video : null,
                     resume: !!video && !video.paused && !video.ended && !video.seeking && !document.hidden };
                 window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload, stableBypass });
             } catch (_) { pendingRecovery = null; }
@@ -126,17 +129,39 @@
     function cancelResume() {
         if (pendingRecovery) pendingRecovery.resume = false;
     }
-    document.addEventListener('pointerdown', event => {
-        if (pendingRecovery?.resume && (event.target === observedVideo || event.target?.closest && playerContainer(event.target))) cancelResume();
-    }, true);
-    document.addEventListener('keydown', event => {
-        if (pendingRecovery?.resume && ['Space', 'KeyK', 'MediaPlayPause', 'MediaPause'].includes(event.code)) cancelResume();
-    }, true);
+    function setUserPause(paused) {
+        userPauseIntent = paused;
+        if (recovery.vaft?.state) recovery.vaft.state.userPauseIntent = paused;
+    }
+    // A native pause during setSrc is expected. Explicit player controls take
+    // precedence even during that grace period, including keyboard activation.
+    function playbackControl(event) {
+        if (!pendingRecovery) return;
+        const target = event.target;
+        const button = target?.closest?.('[data-a-target="player-play-pause-button"]');
+        if (event.type === 'keydown') {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+            const code = event.code || event.key;
+            if (code !== 'MediaPlayPause' && code !== 'MediaPause') {
+                if (target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName)
+                    || (!button && (/^(BUTTON|A)$/.test(target?.tagName)
+                        || target?.closest?.('[role="button"], [role="slider"], [role="textbox"]')))) return;
+                if (code !== 'Space' && code !== 'KeyK' && !(button && (code === 'Enter' || code === 'NumpadEnter'))) return;
+            }
+        } else {
+            if (event.button > 0) return;
+            if (target !== observedVideo && !button && !target?.matches?.('[data-a-target="player-overlay-click-handler"]')) return;
+        }
+        pendingRecovery.userControl = true;
+        cancelResume();
+    }
+    for (const type of ['pointerdown', 'click', 'keydown']) document.addEventListener(type, playbackControl, true);
     function observeRecovery(video, blocked, player) {
         const pending = pendingRecovery;
         if (!pending) return;
         if (pending.channel !== channelKey()) { finishRecovery('unconfirmed', 'navigation'); return; }
         if (!enabled()) { finishRecovery('unconfirmed', 'disabled'); return; }
+        if (pending.userControl && video?.paused) setUserPause(true);
         if (blocked || (video && isUserPaused(video))) { finishRecovery('unconfirmed', 'external-control'); return; }
         if (!video) {
             if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
@@ -144,8 +169,8 @@
         }
         const age = Date.now() - pending.at;
         if (pending.resume && (document.hidden || navigator.onLine === false || isOffline() || video.ended
-            || video.seeking || video.error || age > 8000)) cancelResume();
-        if (pending.resume && age >= 2000 && video.paused && video.readyState >= 1) {
+            || video.seeking || video.error || age > RESUME_MS)) cancelResume();
+        if (pending.resume && video !== pending.originalVideo && age >= 2000 && video.paused && video.readyState >= 1) {
             cancelResume();
             pending.resumeAttempted = true;
             try { player.play()?.catch?.(() => {}); } catch (_) {}
@@ -172,7 +197,11 @@
         neverStartedRecoveries = 0;
         channelUnavailable = false;
     }
-    function onSourceReset() {
+    function onSourceReset(event) {
+        // A new load on the same DOM element is also a valid replacement.
+        if (event?.type === 'loadstart' && pendingRecovery?.originalVideo === event.target) {
+            pendingRecovery.originalVideo = null;
+        }
         if (!enabled() || (recovery.lastReloadAt && Date.now() - recovery.lastReloadAt < COOLDOWN_MS)) return;
         noteExternalReset();
     }
@@ -209,13 +238,18 @@
         return now < externalUntil;
     }
     function onPause() {
-        if (observedVideo?.readyState >= 2) cancelResume();
+        if (pendingRecovery?.userControl) { setUserPause(true); return; }
         const ownPause = recovery.isProgrammaticPause(observedVideo);
+        if (ownPause && pendingRecovery?.originalVideo === observedVideo) return;
+        if (observedVideo?.readyState >= 2) cancelResume();
         const vaftPause = recovery.vaft?.state.weJustPaused;
         if (observedVideo?.error?.code >= 2) return;
         if (!ownPause && (!vaftPause || Date.now() - vaftPause > 2000)) userPauseIntent = true;
     }
-    function onPlay() { userPauseIntent = false; }
+    function onPlay() {
+        if (pendingRecovery) pendingRecovery.userControl = false;
+        setUserPause(false);
+    }
     function observe(video) {
         if (video === observedVideo) return;
         if (observedVideo) {
@@ -226,7 +260,9 @@
         }
         const replaced = video && (observedVideo || everPlayed);
         observedVideo = video;
-        userPauseIntent = !!(video?.paused && video.readyState >= 2 && Date.now() >= recovery.ignorePauseUntil);
+        const replacing = pendingRecovery?.resume && pendingRecovery.channel === channelKey()
+            && Date.now() - pendingRecovery.at <= RESUME_MS;
+        userPauseIntent = !!(!replacing && video?.paused && video.readyState >= 2 && Date.now() >= recovery.ignorePauseUntil);
         lastTime = -1;
         frozenSince = 0;
         if (video) {
@@ -248,7 +284,13 @@
         observe(video);
         return { ps, player, video };
     }
-    function channelKey() { return (location.pathname || '').split('/')[1]?.toLowerCase() || null; }
+    function channelKey() {
+        if (location.hostname === 'player.twitch.tv') {
+            const name = new URLSearchParams(location.search).get('channel') || '';
+            return /^[a-z0-9_]{2,25}$/i.test(name) ? name.toLowerCase() : null;
+        }
+        return (location.pathname || '').match(/^\/(?:popout\/|moderator\/)?([^/]+)/i)?.[1].toLowerCase() || null;
+    }
     function isOffline() {
         return !!document.querySelector('#offline-channel-main-content, [data-a-target="player-overlay-offline"], [data-test-selector="offline-channel"]');
     }
@@ -352,6 +394,8 @@
                 if (pendingRecovery) finishRecovery('unconfirmed', 'disabled');
                 return;
             }
+            const channel = channelKey();
+            if (channel !== lastChannel) recovery.resetStableLive?.();
             const now = Date.now(), c = context();
             if (!c.player || !c.video || c.ps.state?.props?.content?.type !== 'live') {
                 observeRecovery(null, false);
@@ -359,7 +403,6 @@
                 frozenSince = 0;
                 return;
             }
-            const channel = channelKey();
             if (channel !== lastChannel) {
                 if (lastChannel !== null) {
                     consecutiveRecoveries = 0;

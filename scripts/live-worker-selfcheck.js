@@ -64,7 +64,8 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         vm.runInContext(header.slice(start, end), ctx);
     }
     const beforeStable = ctx.Worker, beforeFetch = ctx.fetch;
-    ctx.__reyohohoPlayerRecovery = {};
+    let activeChannel = 'channel';
+    ctx.__reyohohoPlayerRecovery = { channelKey: () => activeChannel };
     let now = Date.now();
     ctx.Date = class extends Date { static now() { return now; } };
     vm.runInContext(stability, ctx);
@@ -164,6 +165,15 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         now += 45001;
         assert(!(await (await workerCtx.fetch(playlistUrl)).text()).includes('PREFETCH'),
             'stable mode resumes on its own');
+        ctx.__reyohohoPlayerRecovery.bypassStableLive();
+        activeChannel = 'other';
+        const existing = new Set(blobs.keys());
+        const other = new ctx.Worker(original);
+        const bootstrap = [...blobs].find(([url, code]) => !existing.has(url) && code.includes('/* reyohoho-stable-live-worker */'));
+        assert(bootstrap?.[1].includes('until: 0'), 'a newly created worker starts on the new channel without a bypass');
+        assert(!(await (await ctx.fetch(playlistUrl)).text()).includes('PREFETCH'), 'navigation clears the page bypass');
+        assert(!(await (await workerCtx.fetch(playlistUrl)).text()).includes('PREFETCH'), 'navigation also resets existing workers');
+        other.terminate();
     }
     worker.terminate();
 }
