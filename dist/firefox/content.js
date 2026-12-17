@@ -459,7 +459,7 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.21', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
 `;
         (document.head || document.documentElement).appendChild(script);
@@ -692,13 +692,14 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
             return enabled() && !externalRecoveryBlocked(context().video)
                 && (!this.lastReloadAt || Date.now() - this.lastReloadAt >= cooldown);
         },
-        noteReload(source) {
+        noteReload(source, stableBypass = false) {
             try {
                 if (pendingRecovery) finishRecovery('unconfirmed', 'superseded');
                 const video = context().video;
                 pendingRecovery = { source, attempt: ++recoveryAttempt, at: Date.now(), channel: channelKey(), video,
-                    time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0 };
-                window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload });
+                    time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0,
+                    resume: !!video && !video.paused && !video.ended && !video.seeking && !document.hidden };
+                window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload, stableBypass });
             } catch (_) { pendingRecovery = null; }
             this.lastReloadAt = Date.now();
             consecutiveRecoveries++;
@@ -760,14 +761,26 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
         pendingRecovery = null;
         try {
             window.__rteDiagnostics?.record('recovery.' + outcome, {
-                source: pending.source, attempt: pending.attempt, ms: Date.now() - pending.at, reason
+                source: pending.source, attempt: pending.attempt, ms: Date.now() - pending.at, reason,
+                resumeAttempted: !!pending.resumeAttempted
             });
         } catch (_) {}
     }
     function totalFrames(video) {
         try { return video?.getVideoPlaybackQuality?.().totalVideoFrames; } catch (_) { return undefined; }
     }
-    function observeRecovery(video, blocked) {
+    // A hard reload can replace both the player and its video after play() returns.
+    // Only the teardown pause belongs to us. Never retry a viewer's pause.
+    function cancelResume() {
+        if (pendingRecovery) pendingRecovery.resume = false;
+    }
+    document.addEventListener('pointerdown', event => {
+        if (pendingRecovery?.resume && (event.target === observedVideo || event.target?.closest && playerContainer(event.target))) cancelResume();
+    }, true);
+    document.addEventListener('keydown', event => {
+        if (pendingRecovery?.resume && ['Space', 'KeyK', 'MediaPlayPause', 'MediaPause'].includes(event.code)) cancelResume();
+    }, true);
+    function observeRecovery(video, blocked, player) {
         const pending = pendingRecovery;
         if (!pending) return;
         if (pending.channel !== channelKey()) { finishRecovery('unconfirmed', 'navigation'); return; }
@@ -777,11 +790,20 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
             if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
             return;
         }
+        const age = Date.now() - pending.at;
+        if (pending.resume && (document.hidden || navigator.onLine === false || isOffline() || video.ended
+            || video.seeking || video.error || age > 8000)) cancelResume();
+        if (pending.resume && age >= 2000 && video.paused && video.readyState >= 1) {
+            cancelResume();
+            pending.resumeAttempted = true;
+            try { player.play()?.catch?.(() => {}); } catch (_) {}
+        }
         const frames = totalFrames(video);
         const hasFrames = video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(frames) && Number.isFinite(pending.frames);
         const progressing = video === pending.video && video.currentTime - pending.time > 0.05
             && (!hasFrames || frames > pending.frames)
             && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2;
+        if (progressing) cancelResume();
         pending.ticks = progressing ? pending.ticks + 1 : 0;
         pending.video = video; pending.time = video.currentTime; pending.frames = frames;
         if (pending.ticks >= 2) finishRecovery('progress', 'primary-video-advancing');
@@ -835,6 +857,7 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
         return now < externalUntil;
     }
     function onPause() {
+        if (observedVideo?.readyState >= 2) cancelResume();
         const ownPause = recovery.isProgrammaticPause(observedVideo);
         const vaftPause = recovery.vaft?.state.weJustPaused;
         if (observedVideo?.error?.code >= 2) return;
@@ -922,8 +945,12 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
         snapshot('RECOVERY ' + (hardReload ? 'hard' : 'soft') + ' reload', c);
         userPauseIntent = false;
         preserveSettings(c);
-        recovery.noteReload('watchdog');
         const video = c.video, wasUnmuted = !video.muted, channel = channelKey();
+        let stableBypass = false;
+        if (!everPlayed && video.readyState < 2 && !totalFrames(video) && recovery.bypassStableLive) {
+            try { recovery.bypassStableLive(); stableBypass = true; } catch (_) {}
+        }
+        recovery.noteReload('watchdog', stableBypass);
         let done = false, unmuteCurrent = wasUnmuted, unmuteOriginal = wasUnmuted;
         const restore = () => {
             if (done) return;
@@ -959,7 +986,7 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
         }
         try {
             c.ps.state.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: true });
-            c.player.play()?.catch?.(() => {});
+            context().player?.play()?.catch?.(() => {});
         } catch (error) {
             restore();
             console.warn('[ReYohoho WD] recovery error:', error);
@@ -999,7 +1026,7 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
             }
             const video = c.video, time = video.currentTime;
             const externalBlocked = externalRecoveryBlocked(video);
-            observeRecovery(video, rteSuspended);
+            observeRecovery(video, rteSuspended, c.player);
             if (rteSuspended) return;
             const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && time - lastTime > 0.05;
@@ -1065,7 +1092,7 @@ globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: '
     try {
         const script = document.createElement('script');
         script.textContent = `// Shared by the page and its player Worker; keep the factory self-contained for toString().
-function createStableLiveFetch(realFetch) {
+function createStableLiveFetch(realFetch, recovery = {}) {
     const IDLE_MS = 1000;
     const DEADLINE_MS = 8000;
     const MAX_BYTES = 16 * 1024 * 1024;
@@ -1289,6 +1316,7 @@ function createStableLiveFetch(realFetch) {
     }
 
     return function stableLiveFetch(input, init) {
+        if (recovery.until > Date.now()) return realFetch(input, init);
         let request, url, method;
         try {
             method = ((init && init.method) || (input instanceof Request && input.method) || 'GET').toUpperCase();
@@ -1343,10 +1371,35 @@ function createWorkerScriptURL(source, prefix) {
             || localStorage.getItem('reyohoho_stable_live') !== 'true' || window.__reyohohoStableLive) return;
     } catch (_) { return; }
     window.__reyohohoStableLive = true;
-    window.fetch = createStableLiveFetch(window.fetch.bind(window));
+    // Let one failed startup try Twitch's own prefetch and segment reads.
+    // Keep routing, VAFT and the saved Stable Live preference unchanged.
+    const recovery = { until: 0 };
+    const workers = new Set();
+    window.fetch = createStableLiveFetch(window.fetch.bind(window), recovery);
+    if (window.__reyohohoPlayerRecovery) {
+        window.__reyohohoPlayerRecovery.bypassStableLive = () => {
+            recovery.until = Date.now() + 45000;
+            for (const ref of workers) {
+                const worker = ref.deref();
+                if (!worker) { workers.delete(ref); continue; }
+                try { worker.postMessage({ type: 'reyohoho-stable-recovery', until: recovery.until }); } catch (_) {}
+            }
+        };
+    }
     const OriginalWorker = window.Worker;
     if (!OriginalWorker) return;
-    const prefix = (window.__rteDiagnosticWorkerSource || '') + \`/* reyohoho-stable-live-worker */\\nif (!self.__reyohohoStableLive) {\\nself.__reyohohoStableLive = true;\\nself.fetch = (\${createStableLiveFetch.toString()})(self.fetch.bind(self));\\n}\\n\`;
+    const prefix = () => (window.__rteDiagnosticWorkerSource || '') + \`/* reyohoho-stable-live-worker */
+if (!self.__reyohohoStableLive) {
+    self.__reyohohoStableLive = true;
+    const recovery = { until: \${recovery.until} };
+    self.addEventListener('message', event => {
+        if (event.data?.type !== 'reyohoho-stable-recovery') return;
+        event.stopImmediatePropagation();
+        if (Number.isFinite(event.data.until)) recovery.until = Math.min(event.data.until, Date.now() + 45000);
+    }, true);
+    self.fetch = (\${createStableLiveFetch.toString()})(self.fetch.bind(self), recovery);
+}
+\`;
     class StableWorker extends OriginalWorker {
         constructor(url, options) {
             let patched;
@@ -1358,7 +1411,7 @@ function createWorkerScriptURL(source, prefix) {
                     xhr.open('GET', parsed.href, false);
                     xhr.send();
                     if (xhr.responseText && !xhr.responseText.includes('/* reyohoho-stable-live-worker */')) {
-                        patched = createWorkerScriptURL(xhr.responseText, prefix);
+                        patched = createWorkerScriptURL(xhr.responseText, prefix());
                     }
                 }
             } catch (_) { /* Leave an unreadable worker untouched. */ }
@@ -1378,7 +1431,12 @@ function createWorkerScriptURL(source, prefix) {
                 this.addEventListener('message', revoke, { once: true });
                 this.addEventListener('error', revoke, { once: true });
                 const terminate = this.terminate;
-                this.terminate = function () { revoke(); return terminate.call(this); };
+                const ref = typeof WeakRef === 'function' ? new WeakRef(this) : null;
+                if (ref) {
+                    for (const old of workers) if (!old.deref()) workers.delete(old);
+                    workers.add(ref);
+                }
+                this.terminate = function () { workers.delete(ref); revoke(); return terminate.call(this); };
             }
         }
     }
@@ -1402,7 +1460,7 @@ function createWorkerScriptURL(source, prefix) {
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.19';
+const VERSION = '2.8.21';
 // Distinct networks first. The protected EventLab relay terminates TLS at DDG.
 // It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
 const DDG_RELAY = 'https://proxy16.eventlab.dev/';
@@ -1697,6 +1755,10 @@ const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 
 function channelFromUrl(url) {
     try {
         const page = new URL(url);
+        if (page.hostname === 'player.twitch.tv') {
+            const channel = page.searchParams.get('channel') || '';
+            return /^[a-z0-9_]{2,25}$/i.test(channel) ? channel.toLowerCase() : null;
+        }
         if (!['www.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(page.hostname)) return null;
         const match = page.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/(?:chat|stream-manager))?\/?$/i);
         const login = match?.[1].toLowerCase();
@@ -1835,27 +1897,34 @@ function renderSupport(panel, goal) {
     card.querySelector('.reyohoho-goal-sums').textContent = rubles(goal.current) + ' из ' + rubles(goal.target);
 }
 
-// One draw per opening. Status updates and asynchronous responses keep that draw.
-function choosePromotion(panel, adEnabled) {
+// A response from a previous opening must not change the current panel.
+const pendingPromotions = new WeakMap();
+async function choosePromotion(panel, adEnabled) {
+    pendingPromotions.delete(panel);
+    const sponsor = panel.querySelector('.reyohoho-sponsor');
+    const support = panel.querySelector('.reyohoho-promo-support');
     if (adEnabled == null) {
         panel.dataset.promo = 'pending';
-        return;
-    }
-    panel.dataset.adEnabled = String(adEnabled === true);
-    panel.dataset.promo = adEnabled === true && Math.random() < 0.5 ? 'sponsor' : 'support';
-    const sponsor = panel.dataset.promo === 'sponsor';
-    panel.querySelector('.reyohoho-sponsor').hidden = !sponsor;
-    const support = panel.querySelector('.reyohoho-promo-support');
-    support.hidden = sponsor;
-    if (sponsor) {
+        sponsor.hidden = support.hidden = true;
         placeSupportLinks(panel, false);
         return;
     }
-    if (goalCache || Date.now() < goalRetryAt) renderSupport(panel, goalCache);
-    void (async () => {
-        const goal = await loadBoostyGoal();
-        if (!support.hidden) renderSupport(panel, goal);
-    })();
+    panel.dataset.adEnabled = String(adEnabled === true);
+    function show(goal) {
+        const showSponsor = adEnabled === true && (!goal || Math.random() < 0.5);
+        panel.dataset.promo = showSponsor ? 'sponsor' : 'support';
+        sponsor.hidden = !showSponsor;
+        support.hidden = showSponsor;
+        if (showSponsor) placeSupportLinks(panel, false);
+        else renderSupport(panel, goal);
+    }
+    if (Date.now() < goalRetryAt) return show(goalCache);
+    show(null);
+    pendingPromotions.set(panel, show);
+    const goal = await loadBoostyGoal();
+    if (pendingPromotions.get(panel) !== show) return;
+    pendingPromotions.delete(panel);
+    if (goal) show(goal);
 }
 
 // ============================================
@@ -2378,7 +2447,8 @@ function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, h
         : null;
 
     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => {
-        if (typeof tubernetAdEnabled === 'boolean' && panel.dataset.promo === 'pending') {
+        if (typeof tubernetAdEnabled === 'boolean'
+            && (panel.dataset.promo === 'pending' || panel.dataset.adEnabled !== String(tubernetAdEnabled))) {
             choosePromotion(panel, tubernetAdEnabled);
         }
         const extToggle = panel.querySelector('#reyohoho-ext-toggle');
@@ -2788,6 +2858,7 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
     let extensionEnabled = true;
     let vaftEnabled = false;
     let vaftInitialized = false;
+    let vaftRootObserver = null;
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
@@ -2911,7 +2982,20 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
 
     // Inject VAFT into page context
     function injectVAFT() {
-        if (vaftInitialized) return;
+        if (vaftInitialized || vaftRootObserver) return;
+
+        // A userscript can run before <html> exists. Waiting for DOMContentLoaded
+        // would miss the player's first Worker.
+        if (isUserscript && !document.documentElement) {
+            vaftRootObserver = new MutationObserver(() => {
+                if (!document.documentElement) return;
+                vaftRootObserver.disconnect();
+                vaftRootObserver = null;
+                if (vaftEnabled) injectVAFT();
+            });
+            vaftRootObserver.observe(document, { childList: true });
+            return;
+        }
         
         try {
             const script = document.createElement('script');
@@ -6442,6 +6526,7 @@ function createMediaSequencer(log) {
             }
             
             // Reload to apply changes
+            diagnostics.recorder?.record('extension.toggle', { enabled });
             await diagnostics.flush('settings');
             location.reload();
         } catch (e) {

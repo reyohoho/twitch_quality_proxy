@@ -456,5 +456,5 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', false);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.19', platform: 'extension' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.21', platform: 'extension' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }

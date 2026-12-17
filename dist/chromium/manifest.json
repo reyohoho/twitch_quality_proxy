@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ReYohoho Twitch Quality",
-  "version": "2.8.19",
+  "version": "2.8.21",
   "description": "Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.",
   "permissions": [
     "declarativeNetRequest",

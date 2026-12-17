@@ -38,7 +38,7 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
     class NativeWorker {
         constructor(url) { this.source = blobs.get(url); this.url = url; }
         addEventListener() {}
-        postMessage() {}
+        postMessage(data) { this.deliver?.(data); }
         terminate() {}
     }
     Object.defineProperty(NativeWorker, 'toString', { value: () => 'function Worker() { [native code] }' });
@@ -64,6 +64,9 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         vm.runInContext(header.slice(start, end), ctx);
     }
     const beforeStable = ctx.Worker, beforeFetch = ctx.fetch;
+    ctx.__reyohohoPlayerRecovery = {};
+    let now = Date.now();
+    ctx.Date = class extends Date { static now() { return now; } };
     vm.runInContext(stability, ctx);
     if (!stable || !enabled) {
         assert.strictEqual(ctx.Worker, beforeStable, 'disabled does not patch Worker');
@@ -110,11 +113,21 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
     assert(worker instanceof native);
     assert(worker instanceof ctx.Worker, 'constructor/prototype semantics');
     new vm.Script(worker.source);
+    const listeners = [];
+    worker.deliver = data => {
+        let stopped = false;
+        for (const fn of listeners) {
+            fn({ data, stopImmediatePropagation() { stopped = true; } });
+            if (stopped) return;
+        }
+        assert.fail('control message reached the Twitch worker');
+    };
     const workerCtx = vm.createContext({
         console: ctx.console, URL: LocalURL, Blob: ScriptBlob, XMLHttpRequest: XHR,
         Request, Response, Headers, TextDecoder, ReadableStream, AbortController, AbortSignal, DOMException, Uint8Array, atob,
         setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {}, fetch: rawFetch,
-        addEventListener() {}, postMessage() {}
+        Date: ctx.Date,
+        addEventListener(name, fn) { if (name === 'message') listeners.push(fn); }, postMessage() {}
     });
     workerCtx.self = workerCtx;
     workerCtx.importScripts = url => {
@@ -138,6 +151,19 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
         assert.strictEqual(requests, before, 'synthetic VAFT response never reaches stable fetch');
         assert.strictEqual(blank.status, 200);
         await blank.arrayBuffer();
+    }
+    if (stable && enabled) {
+        ctx.__reyohohoPlayerRecovery.bypassStableLive();
+        assert((await (await ctx.fetch(playlistUrl)).text()).includes('PREFETCH'));
+        const fresh = new ctx.Worker(original);
+        assert([...blobs.values()].some(s => s.includes('until: ' + (now + 45000))),
+            'a replacement worker inherits the same deadline');
+        fresh.terminate();
+        assert((await (await workerCtx.fetch(playlistUrl)).text()).includes('PREFETCH'),
+            'the current worker also suspends transforms');
+        now += 45001;
+        assert(!(await (await workerCtx.fetch(playlistUrl)).text()).includes('PREFETCH'),
+            'stable mode resumes on its own');
     }
     worker.terminate();
 }

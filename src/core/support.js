@@ -91,25 +91,32 @@ function renderSupport(panel, goal) {
     card.querySelector('.reyohoho-goal-sums').textContent = rubles(goal.current) + ' из ' + rubles(goal.target);
 }
 
-// One draw per opening. Status updates and asynchronous responses keep that draw.
-function choosePromotion(panel, adEnabled) {
+// A response from a previous opening must not change the current panel.
+const pendingPromotions = new WeakMap();
+async function choosePromotion(panel, adEnabled) {
+    pendingPromotions.delete(panel);
+    const sponsor = panel.querySelector('.reyohoho-sponsor');
+    const support = panel.querySelector('.reyohoho-promo-support');
     if (adEnabled == null) {
         panel.dataset.promo = 'pending';
-        return;
-    }
-    panel.dataset.adEnabled = String(adEnabled === true);
-    panel.dataset.promo = adEnabled === true && Math.random() < 0.5 ? 'sponsor' : 'support';
-    const sponsor = panel.dataset.promo === 'sponsor';
-    panel.querySelector('.reyohoho-sponsor').hidden = !sponsor;
-    const support = panel.querySelector('.reyohoho-promo-support');
-    support.hidden = sponsor;
-    if (sponsor) {
+        sponsor.hidden = support.hidden = true;
         placeSupportLinks(panel, false);
         return;
     }
-    if (goalCache || Date.now() < goalRetryAt) renderSupport(panel, goalCache);
-    void (async () => {
-        const goal = await loadBoostyGoal();
-        if (!support.hidden) renderSupport(panel, goal);
-    })();
+    panel.dataset.adEnabled = String(adEnabled === true);
+    function show(goal) {
+        const showSponsor = adEnabled === true && (!goal || Math.random() < 0.5);
+        panel.dataset.promo = showSponsor ? 'sponsor' : 'support';
+        sponsor.hidden = !showSponsor;
+        support.hidden = showSponsor;
+        if (showSponsor) placeSupportLinks(panel, false);
+        else renderSupport(panel, goal);
+    }
+    if (Date.now() < goalRetryAt) return show(goalCache);
+    show(null);
+    pendingPromotions.set(panel, show);
+    const goal = await loadBoostyGoal();
+    if (pendingPromotions.get(panel) !== show) return;
+    pendingPromotions.delete(panel);
+    if (goal) show(goal);
 }

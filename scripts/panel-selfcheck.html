@@ -6,17 +6,22 @@
 <main data-a-target="player-settings-menu" style="width: 280px"></main>
 <output></output>
 <script src="../src/core/constants.js"></script>
+<script src="../src/core/diagnostics.js"></script>
+<script src="../src/core/support.js"></script>
 <script src="../src/core/ui-panel.js"></script>
 <script>
+    // Cached empty feed. The previous lottery showed the support card on this draw.
+    goalRetryAt = Date.now() + 60000;
+    Math.random = () => 0.99;
     const menu = document.querySelector('main');
     const callbacks = {
         panelCompact: false,
         onPanelCompactChange(compact) { this.panelCompact = compact; },
         onStableLiveToggle(enabled) { window.stableLiveChanged = enabled; }
     };
-    function openMenu() {
+    function openMenu(adEnabled = true) {
         menu.replaceChildren();
-        injectIntoElement(menu, true, false, { status: 'active' }, callbacks, {}, false, false);
+        injectIntoElement(menu, true, false, { status: 'active' }, callbacks, {}, false, adEnabled);
         return menu.querySelector('.reyohoho-panel-toggle');
     }
     function visibleControls() {
@@ -25,15 +30,23 @@
     function check(ok, message) {
         if (!ok) throw new Error(message);
     }
-    let button = openMenu();
+    let button = openMenu(null);
     check(button.getAttribute('aria-expanded') === 'true', 'Expanded on first use');
     button.click();
     check(visibleControls().length === 1 && visibleControls()[0] === button, 'Only the expand button without a sponsor');
-    applyTubernetAdState(menu, true);
+    updateAllPanels(true, false, { status: 'active' }, {}, false, true);
     check(visibleControls().length === 2 && visibleControls().includes(menu.querySelector('.reyohoho-sponsor')), 'Sponsor can appear while compact');
     button = openMenu();
     check(button.getAttribute('aria-expanded') === 'false', 'Compact on reopen');
+    check(visibleControls().includes(menu.querySelector('.reyohoho-sponsor')), 'Tubernet on reopen with no goal');
     button.click();
+    check(menu.querySelector('.reyohoho-sponsor').getClientRects().length, 'Sponsor remains visible on expand');
+    check(menu.querySelector('.reyohoho-proxy-settings > .reyohoho-links').getClientRects().length, 'Support links stay in footer');
+    updateAllPanels(true, false, { status: 'active' }, {}, false, false);
+    check(!menu.querySelector('.reyohoho-sponsor').getClientRects().length, 'Disabled sponsor stays hidden');
+    check(menu.querySelector('.reyohoho-support-card .reyohoho-links').getClientRects().length, 'Fallback when ads are disabled');
+    updateAllPanels(true, false, { status: 'active' }, {}, false, true);
+    check(menu.querySelector('.reyohoho-sponsor').getClientRects().length, 'Tubernet returns when ads are enabled');
     check(menu.querySelector('.reyohoho-playback-note').getClientRects().length, 'Playback notice restored');
     check(menu.querySelector('#reyohoho-ext-toggle').checked, 'Proxy setting preserved');
     const stableToggle = menu.querySelector('#reyohoho-stable-live-toggle');

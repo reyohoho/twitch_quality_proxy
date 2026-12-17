@@ -29,8 +29,8 @@ class Events {
         this.listeners.get(name).add(callback);
     }
     removeEventListener(name, callback) { this.listeners.get(name)?.delete(callback); }
-    emit(name, target = this) {
-        for (const callback of [...(this.listeners.get(name) || [])]) callback({ target });
+    emit(name, target = this, extra = {}) {
+        for (const callback of [...(this.listeners.get(name) || [])]) callback({ target, ...extra });
     }
 }
 function harness(options = {}) {
@@ -160,6 +160,61 @@ function harness(options = {}) {
         root(value) { root = value; }, makeRoot,
         now: () => now
     };
+}
+
+// The old player accepts play() while its replacement is still coming up paused.
+function stalledStartup() {
+    const h = harness();
+    h.attachVaft();
+    Object.assign(h.video, { currentTime: 0, end: 0, readyState: 1, videoWidth: 0, videoHeight: 0 });
+    h.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: 0 });
+    let bypass = 0, resumes = 0;
+    h.ctx.__reyohohoPlayerRecovery.bypassStableLive = () => { bypass++; };
+    h.advance(19000);
+    assert.strictEqual(h.reloads.length, 1);
+    const next = Object.assign(new Events(), h.video, { listeners: new Map(), paused: true });
+    const current = { ...h.player, getHTMLVideoElement: () => next, play() { resumes++; } };
+    h.ctx.__reyohohoPlayerRecovery.vaft.getPlayerAndState = () => ({ player: current, state: h.state });
+    return { h, next, bypass, resumes: () => resumes };
+}
+{
+    const { h, next, resumes, bypass } = stalledStartup();
+    h.advance(5000);
+    assert.strictEqual(resumes(), 1, 'resume the current player after a teardown pause');
+    assert.strictEqual(bypass, 1, 'retry a failed first frame without Stable Live transforms');
+    assert(!h.diagnosticEvents.some(e => e.type === 'recovery.progress'));
+    next.paused = false; next.readyState = 3;
+    for (let n = 0; n < 3; n++) { next.currentTime++; h.advance(1000); }
+    assert(h.diagnosticEvents.some(e => e.type === 'recovery.reload' && e.data.stableBypass));
+    assert(h.diagnosticEvents.some(e => e.type === 'recovery.progress' && e.data.resumeAttempted));
+    assert.strictEqual(h.reloads.length, 1);
+}
+for (const guard of ['input', 'keyboard', 'new-pause', 'rewind', 'restart', 'hidden', 'offline', 'disabled', 'navigation', 'vod', 'error', 'seek', 'ended', 'detached', 'never-ready']) {
+    const { h, next, resumes } = stalledStartup();
+    h.advance(1000);
+    if (guard === 'input') h.ctx.document.emit('pointerdown', next);
+    if (guard === 'keyboard') h.ctx.document.emit('keydown', next, { code: 'KeyK' });
+    if (guard === 'new-pause') { next.paused = false; next.readyState = 3; next.emit('play'); next.paused = true; next.emit('pause'); }
+    if (guard === 'rewind') h.rewind();
+    if (guard === 'restart') h.rte.busy = true;
+    if (guard === 'hidden') h.ctx.document.hidden = true;
+    if (guard === 'offline') h.ctx.navigator.onLine = false;
+    if (guard === 'disabled') h.saved.set('reyohoho_enabled', 'false');
+    if (guard === 'navigation') h.ctx.location.pathname = '/other';
+    if (guard === 'vod') h.state.props.content.type = 'vod';
+    if (guard === 'error') next.error = { code: 3 };
+    if (guard === 'seek') next.seeking = true;
+    if (guard === 'ended') next.ended = true;
+    if (guard === 'detached') next.isConnected = false;
+    if (guard === 'never-ready') next.readyState = 0;
+    h.advance(12000);
+    assert.equal(resumes(), 0, guard + ' prevents automatic play');
+}
+{
+    const { h, resumes } = stalledStartup();
+    h.advance(61000);
+    assert.strictEqual(resumes(), 1, 'no loop when play() does not help');
+    assert.strictEqual(h.reloads.length, 1);
 }
 
 // A reload is an attempt, not evidence of successful playback.

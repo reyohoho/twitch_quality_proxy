@@ -5,11 +5,11 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 let now = 10000000;
-let roll = 0;
+let roll = 0, draws = 0;
 const calls = [];
 const runtime = vm.createContext({
     AbortController, setTimeout, clearTimeout, Date: { now: () => now },
-    Math: Object.assign(Object.create(Math), { random: () => roll }),
+    Math: Object.assign(Object.create(Math), { random: () => { draws++; return roll; } }),
     fetch: async (url, opts) => {
         calls.push(url);
         assert.equal(opts.credentials, 'omit');
@@ -58,12 +58,14 @@ let input = {data:[
     const panel = node(), goal = panel.querySelector('.reyohoho-goal');
     const sponsor = panel.querySelector('.reyohoho-sponsor');
     const fallback = panel.querySelector('.reyohoho-support-card');
-    choosePromotion(panel,true);
+    const support = panel.querySelector('.reyohoho-promo-support');
+    const linksNode = panel.querySelector('.reyohoho-links');
+    const first = choosePromotion(panel,true);
     assert.equal(sponsor.hidden,false);
-    assert.equal(calls.length,0);
-    choosePromotion(panel,false);
-    await Promise.all([loadBoostyGoal(),loadBoostyGoal()]);
-    await new Promise(setImmediate);
+    assert.equal(support.hidden,true);
+    assert.equal(draws,0,'no lottery until an active goal is known');
+    await Promise.all([first,choosePromotion(panel,false),loadBoostyGoal()]);
+    assert.equal(draws,0,'a late response cannot redraw an earlier opening');
     assert.equal(sponsor.hidden,true);
     assert.equal(goal.hidden,false);
     assert.equal(fallback.hidden,true);
@@ -72,6 +74,10 @@ let input = {data:[
     assert.equal(goal.querySelector('.reyohoho-goal-percent').textContent,'110%');
     assert.equal(goal.querySelector('.reyohoho-goal-name').textContent,'<b>test</b>');
     assert.equal(calls.length,2,'one failed origin then one backup for concurrent callers');
+    choosePromotion(panel,true);
+    assert.equal(sponsor.hidden,false,'active goal can alternate with sponsor');
+    assert.equal(support.hidden,true);
+    assert.equal(draws,1);
     input = {data:[]};
     roll = 0.5;
     now+=899999;
@@ -79,22 +85,37 @@ let input = {data:[
     assert.equal(goal.hidden,false);
     assert.equal(calls.length,2);
     now++;
-    choosePromotion(panel,true);
-    await loadBoostyGoal();
-    await new Promise(setImmediate);
-    assert.equal(fallback.hidden,false);
-    assert.equal(sponsor.hidden,true);
-    assert.equal(goal.hidden,true);
-    assert.equal(panel.querySelector('.reyohoho-links').parentElement,fallback);
-    assert.equal(calls.length,4);
-    roll=0.1;
-    choosePromotion(panel,true);
+    const refresh = choosePromotion(panel,true);
+    assert.equal(sponsor.hidden,false,'expired goal is not shown while refreshing');
+    await refresh;
+    assert.equal(support.hidden,true);
     assert.equal(sponsor.hidden,false);
-    assert.equal(panel.querySelector('.reyohoho-links').parentElement,panel);
-    choosePromotion(panel,false);
-    await new Promise(setImmediate);
+    assert.equal(linksNode.parentElement,panel);
+    assert.equal(calls.length,4);
+    for (roll of [0,0.49,0.5,0.99]) {
+        await choosePromotion(panel,true);
+        assert.equal(sponsor.hidden,false);
+        assert.equal(support.hidden,true);
+        assert.equal(linksNode.parentElement,panel);
+    }
+    assert.equal(draws,2,'only active goals with advertising enabled need a draw');
+    await choosePromotion(panel,false);
     assert.equal(sponsor.hidden,true);
     assert.equal(fallback.hidden,false);
+    assert.equal(linksNode.parentElement,fallback);
     assert.equal(calls.length,4,'empty results also have a TTL');
+    for (input of [{data:[{targetSum:200,finishTime:123}]},{error:true}]) {
+        now+=900000;
+        await choosePromotion(panel,true);
+        assert.equal(sponsor.hidden,false,'closed or unavailable goal keeps Tubernet');
+        assert.equal(support.hidden,true);
+        assert.equal(linksNode.parentElement,panel);
+    }
+    now+=60000;
+    input = {data:[{targetSum:100,currentSum:10,finishTime:null}]};
+    await choosePromotion(panel,true);
+    assert.equal(sponsor.hidden,true,'new goals return to the rotation');
+    assert.equal(goal.hidden,false);
+    assert.equal(draws,3);
     console.log('support-selfcheck: OK');
 })().catch(err=>{console.error(err); process.exitCode=1;});

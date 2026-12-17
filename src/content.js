@@ -276,6 +276,7 @@
             }
             
             // Reload to apply changes
+            diagnostics.recorder?.record('extension.toggle', { enabled });
             await diagnostics.flush('settings');
             location.reload();
         } catch (e) {

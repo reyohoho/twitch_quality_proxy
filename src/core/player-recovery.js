@@ -44,13 +44,14 @@
             return enabled() && !externalRecoveryBlocked(context().video)
                 && (!this.lastReloadAt || Date.now() - this.lastReloadAt >= cooldown);
         },
-        noteReload(source) {
+        noteReload(source, stableBypass = false) {
             try {
                 if (pendingRecovery) finishRecovery('unconfirmed', 'superseded');
                 const video = context().video;
                 pendingRecovery = { source, attempt: ++recoveryAttempt, at: Date.now(), channel: channelKey(), video,
-                    time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0 };
-                window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload });
+                    time: video?.currentTime ?? -1, frames: totalFrames(video), ticks: 0,
+                    resume: !!video && !video.paused && !video.ended && !video.seeking && !document.hidden };
+                window.__rteDiagnostics?.record('recovery.reload', { source, attempt: recoveryAttempt, channel: channelKey(), stallSeconds, initialSeconds, hardReload, stableBypass });
             } catch (_) { pendingRecovery = null; }
             this.lastReloadAt = Date.now();
             consecutiveRecoveries++;
@@ -112,14 +113,26 @@
         pendingRecovery = null;
         try {
             window.__rteDiagnostics?.record('recovery.' + outcome, {
-                source: pending.source, attempt: pending.attempt, ms: Date.now() - pending.at, reason
+                source: pending.source, attempt: pending.attempt, ms: Date.now() - pending.at, reason,
+                resumeAttempted: !!pending.resumeAttempted
             });
         } catch (_) {}
     }
     function totalFrames(video) {
         try { return video?.getVideoPlaybackQuality?.().totalVideoFrames; } catch (_) { return undefined; }
     }
-    function observeRecovery(video, blocked) {
+    // A hard reload can replace both the player and its video after play() returns.
+    // Only the teardown pause belongs to us. Never retry a viewer's pause.
+    function cancelResume() {
+        if (pendingRecovery) pendingRecovery.resume = false;
+    }
+    document.addEventListener('pointerdown', event => {
+        if (pendingRecovery?.resume && (event.target === observedVideo || event.target?.closest && playerContainer(event.target))) cancelResume();
+    }, true);
+    document.addEventListener('keydown', event => {
+        if (pendingRecovery?.resume && ['Space', 'KeyK', 'MediaPlayPause', 'MediaPause'].includes(event.code)) cancelResume();
+    }, true);
+    function observeRecovery(video, blocked, player) {
         const pending = pendingRecovery;
         if (!pending) return;
         if (pending.channel !== channelKey()) { finishRecovery('unconfirmed', 'navigation'); return; }
@@ -129,11 +142,20 @@
             if (Date.now() - pending.at >= 45000) finishRecovery('unconfirmed', 'observation-timeout');
             return;
         }
+        const age = Date.now() - pending.at;
+        if (pending.resume && (document.hidden || navigator.onLine === false || isOffline() || video.ended
+            || video.seeking || video.error || age > 8000)) cancelResume();
+        if (pending.resume && age >= 2000 && video.paused && video.readyState >= 1) {
+            cancelResume();
+            pending.resumeAttempted = true;
+            try { player.play()?.catch?.(() => {}); } catch (_) {}
+        }
         const frames = totalFrames(video);
         const hasFrames = video.videoWidth > 0 && video.videoHeight > 0 && Number.isFinite(frames) && Number.isFinite(pending.frames);
         const progressing = video === pending.video && video.currentTime - pending.time > 0.05
             && (!hasFrames || frames > pending.frames)
             && !video.paused && !video.seeking && !video.ended && !video.error && video.readyState >= 2;
+        if (progressing) cancelResume();
         pending.ticks = progressing ? pending.ticks + 1 : 0;
         pending.video = video; pending.time = video.currentTime; pending.frames = frames;
         if (pending.ticks >= 2) finishRecovery('progress', 'primary-video-advancing');
@@ -187,6 +209,7 @@
         return now < externalUntil;
     }
     function onPause() {
+        if (observedVideo?.readyState >= 2) cancelResume();
         const ownPause = recovery.isProgrammaticPause(observedVideo);
         const vaftPause = recovery.vaft?.state.weJustPaused;
         if (observedVideo?.error?.code >= 2) return;
@@ -274,8 +297,12 @@
         snapshot('RECOVERY ' + (hardReload ? 'hard' : 'soft') + ' reload', c);
         userPauseIntent = false;
         preserveSettings(c);
-        recovery.noteReload('watchdog');
         const video = c.video, wasUnmuted = !video.muted, channel = channelKey();
+        let stableBypass = false;
+        if (!everPlayed && video.readyState < 2 && !totalFrames(video) && recovery.bypassStableLive) {
+            try { recovery.bypassStableLive(); stableBypass = true; } catch (_) {}
+        }
+        recovery.noteReload('watchdog', stableBypass);
         let done = false, unmuteCurrent = wasUnmuted, unmuteOriginal = wasUnmuted;
         const restore = () => {
             if (done) return;
@@ -311,7 +338,7 @@
         }
         try {
             c.ps.state.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: true });
-            c.player.play()?.catch?.(() => {});
+            context().player?.play()?.catch?.(() => {});
         } catch (error) {
             restore();
             console.warn('[ReYohoho WD] recovery error:', error);
@@ -351,7 +378,7 @@
             }
             const video = c.video, time = video.currentTime;
             const externalBlocked = externalRecoveryBlocked(video);
-            observeRecovery(video, rteSuspended);
+            observeRecovery(video, rteSuspended, c.player);
             if (rteSuspended) return;
             const ahead = bufferAhead(video);
             const advancing = lastTime >= 0 && time - lastTime > 0.05;

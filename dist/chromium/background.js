@@ -6,7 +6,7 @@
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.19';
+const VERSION = '2.8.21';
 // Distinct networks first. The protected EventLab relay terminates TLS at DDG.
 // It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
 const DDG_RELAY = 'https://proxy16.eventlab.dev/';
@@ -301,6 +301,10 @@ const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 
 function channelFromUrl(url) {
     try {
         const page = new URL(url);
+        if (page.hostname === 'player.twitch.tv') {
+            const channel = page.searchParams.get('channel') || '';
+            return /^[a-z0-9_]{2,25}$/i.test(channel) ? channel.toLowerCase() : null;
+        }
         if (!['www.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(page.hostname)) return null;
         const match = page.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/(?:chat|stream-manager))?\/?$/i);
         const login = match?.[1].toLowerCase();

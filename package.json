@@ -1,6 +1,6 @@
 {
   "name": "reyohoho-twitch-quality",
-  "version": "2.8.20",
+  "version": "2.8.21",
   "description": "Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.",
   "author": "ReYohoho",
   "license": "MIT",

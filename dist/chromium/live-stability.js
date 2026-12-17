@@ -1,5 +1,5 @@
 // Shared by the page and its player Worker; keep the factory self-contained for toString().
-function createStableLiveFetch(realFetch) {
+function createStableLiveFetch(realFetch, recovery = {}) {
     const IDLE_MS = 1000;
     const DEADLINE_MS = 8000;
     const MAX_BYTES = 16 * 1024 * 1024;
@@ -223,6 +223,7 @@ function createStableLiveFetch(realFetch) {
     }
 
     return function stableLiveFetch(input, init) {
+        if (recovery.until > Date.now()) return realFetch(input, init);
         let request, url, method;
         try {
             method = ((init && init.method) || (input instanceof Request && input.method) || 'GET').toUpperCase();
@@ -277,10 +278,35 @@ function createWorkerScriptURL(source, prefix) {
             || localStorage.getItem('reyohoho_stable_live') !== 'true' || window.__reyohohoStableLive) return;
     } catch (_) { return; }
     window.__reyohohoStableLive = true;
-    window.fetch = createStableLiveFetch(window.fetch.bind(window));
+    // Let one failed startup try Twitch's own prefetch and segment reads.
+    // Keep routing, VAFT and the saved Stable Live preference unchanged.
+    const recovery = { until: 0 };
+    const workers = new Set();
+    window.fetch = createStableLiveFetch(window.fetch.bind(window), recovery);
+    if (window.__reyohohoPlayerRecovery) {
+        window.__reyohohoPlayerRecovery.bypassStableLive = () => {
+            recovery.until = Date.now() + 45000;
+            for (const ref of workers) {
+                const worker = ref.deref();
+                if (!worker) { workers.delete(ref); continue; }
+                try { worker.postMessage({ type: 'reyohoho-stable-recovery', until: recovery.until }); } catch (_) {}
+            }
+        };
+    }
     const OriginalWorker = window.Worker;
     if (!OriginalWorker) return;
-    const prefix = (window.__rteDiagnosticWorkerSource || '') + `/* reyohoho-stable-live-worker */\nif (!self.__reyohohoStableLive) {\nself.__reyohohoStableLive = true;\nself.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self));\n}\n`;
+    const prefix = () => (window.__rteDiagnosticWorkerSource || '') + `/* reyohoho-stable-live-worker */
+if (!self.__reyohohoStableLive) {
+    self.__reyohohoStableLive = true;
+    const recovery = { until: ${recovery.until} };
+    self.addEventListener('message', event => {
+        if (event.data?.type !== 'reyohoho-stable-recovery') return;
+        event.stopImmediatePropagation();
+        if (Number.isFinite(event.data.until)) recovery.until = Math.min(event.data.until, Date.now() + 45000);
+    }, true);
+    self.fetch = (${createStableLiveFetch.toString()})(self.fetch.bind(self), recovery);
+}
+`;
     class StableWorker extends OriginalWorker {
         constructor(url, options) {
             let patched;
@@ -292,7 +318,7 @@ function createWorkerScriptURL(source, prefix) {
                     xhr.open('GET', parsed.href, false);
                     xhr.send();
                     if (xhr.responseText && !xhr.responseText.includes('/* reyohoho-stable-live-worker */')) {
-                        patched = createWorkerScriptURL(xhr.responseText, prefix);
+                        patched = createWorkerScriptURL(xhr.responseText, prefix());
                     }
                 }
             } catch (_) { /* Leave an unreadable worker untouched. */ }
@@ -312,7 +338,12 @@ function createWorkerScriptURL(source, prefix) {
                 this.addEventListener('message', revoke, { once: true });
                 this.addEventListener('error', revoke, { once: true });
                 const terminate = this.terminate;
-                this.terminate = function () { revoke(); return terminate.call(this); };
+                const ref = typeof WeakRef === 'function' ? new WeakRef(this) : null;
+                if (ref) {
+                    for (const old of workers) if (!old.deref()) workers.delete(old);
+                    workers.add(ref);
+                }
+                this.terminate = function () { workers.delete(ref); revoke(); return terminate.call(this); };
             }
         }
     }

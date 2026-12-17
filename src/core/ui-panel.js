@@ -518,7 +518,8 @@ function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, h
         : null;
 
     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => {
-        if (typeof tubernetAdEnabled === 'boolean' && panel.dataset.promo === 'pending') {
+        if (typeof tubernetAdEnabled === 'boolean'
+            && (panel.dataset.promo === 'pending' || panel.dataset.adEnabled !== String(tubernetAdEnabled))) {
             choosePromotion(panel, tubernetAdEnabled);
         }
         const extToggle = panel.querySelector('#reyohoho-ext-toggle');

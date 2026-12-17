@@ -6,7 +6,7 @@
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.19';
+const VERSION = '2.8.21';
 // Distinct networks first. The protected EventLab relay terminates TLS at DDG.
 // It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
 const DDG_RELAY = 'https://proxy16.eventlab.dev/';
@@ -301,6 +301,10 @@ const NON_CHANNEL_PATHS = new Set(['directory', 'videos', 'settings', 'search', 
 function channelFromUrl(url) {
     try {
         const page = new URL(url);
+        if (page.hostname === 'player.twitch.tv') {
+            const channel = page.searchParams.get('channel') || '';
+            return /^[a-z0-9_]{2,25}$/i.test(channel) ? channel.toLowerCase() : null;
+        }
         if (!['www.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(page.hostname)) return null;
         const match = page.pathname.match(/^\/(?:popout\/|moderator\/)?([a-z0-9_]{2,25})(?:\/(?:chat|stream-manager))?\/?$/i);
         const login = match?.[1].toLowerCase();
@@ -439,27 +443,34 @@ function renderSupport(panel, goal) {
     card.querySelector('.reyohoho-goal-sums').textContent = rubles(goal.current) + ' из ' + rubles(goal.target);
 }
 
-// One draw per opening. Status updates and asynchronous responses keep that draw.
-function choosePromotion(panel, adEnabled) {
+// A response from a previous opening must not change the current panel.
+const pendingPromotions = new WeakMap();
+async function choosePromotion(panel, adEnabled) {
+    pendingPromotions.delete(panel);
+    const sponsor = panel.querySelector('.reyohoho-sponsor');
+    const support = panel.querySelector('.reyohoho-promo-support');
     if (adEnabled == null) {
         panel.dataset.promo = 'pending';
-        return;
-    }
-    panel.dataset.adEnabled = String(adEnabled === true);
-    panel.dataset.promo = adEnabled === true && Math.random() < 0.5 ? 'sponsor' : 'support';
-    const sponsor = panel.dataset.promo === 'sponsor';
-    panel.querySelector('.reyohoho-sponsor').hidden = !sponsor;
-    const support = panel.querySelector('.reyohoho-promo-support');
-    support.hidden = sponsor;
-    if (sponsor) {
+        sponsor.hidden = support.hidden = true;
         placeSupportLinks(panel, false);
         return;
     }
-    if (goalCache || Date.now() < goalRetryAt) renderSupport(panel, goalCache);
-    void (async () => {
-        const goal = await loadBoostyGoal();
-        if (!support.hidden) renderSupport(panel, goal);
-    })();
+    panel.dataset.adEnabled = String(adEnabled === true);
+    function show(goal) {
+        const showSponsor = adEnabled === true && (!goal || Math.random() < 0.5);
+        panel.dataset.promo = showSponsor ? 'sponsor' : 'support';
+        sponsor.hidden = !showSponsor;
+        support.hidden = showSponsor;
+        if (showSponsor) placeSupportLinks(panel, false);
+        else renderSupport(panel, goal);
+    }
+    if (Date.now() < goalRetryAt) return show(goalCache);
+    show(null);
+    pendingPromotions.set(panel, show);
+    const goal = await loadBoostyGoal();
+    if (pendingPromotions.get(panel) !== show) return;
+    pendingPromotions.delete(panel);
+    if (goal) show(goal);
 }
 
 // ============================================
@@ -982,7 +993,8 @@ function updateAllPanels(extensionEnabled, vaftEnabled, proxyStatus, ircProxy, h
         : null;
 
     document.querySelectorAll('.reyohoho-proxy-settings').forEach(panel => {
-        if (typeof tubernetAdEnabled === 'boolean' && panel.dataset.promo === 'pending') {
+        if (typeof tubernetAdEnabled === 'boolean'
+            && (panel.dataset.promo === 'pending' || panel.dataset.adEnabled !== String(tubernetAdEnabled))) {
             choosePromotion(panel, tubernetAdEnabled);
         }
         const extToggle = panel.querySelector('#reyohoho-ext-toggle');
@@ -1392,6 +1404,7 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
     let extensionEnabled = true;
     let vaftEnabled = false;
     let vaftInitialized = false;
+    let vaftRootObserver = null;
     let ircProxyEnabled = false;
     let ircProxyAvailable = true;
     let hideAudioOnlyEnabled = false;
@@ -1515,7 +1528,20 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
 
     // Inject VAFT into page context
     function injectVAFT() {
-        if (vaftInitialized) return;
+        if (vaftInitialized || vaftRootObserver) return;
+
+        // A userscript can run before <html> exists. Waiting for DOMContentLoaded
+        // would miss the player's first Worker.
+        if (isUserscript && !document.documentElement) {
+            vaftRootObserver = new MutationObserver(() => {
+                if (!document.documentElement) return;
+                vaftRootObserver.disconnect();
+                vaftRootObserver = null;
+                if (vaftEnabled) injectVAFT();
+            });
+            vaftRootObserver.observe(document, { childList: true });
+            return;
+        }
         
         try {
             const script = document.createElement('script');
@@ -1619,6 +1645,7 @@ function startContentDiagnostics({ api, userscript, version, getContext }) {
             }
             
             // Reload to apply changes
+            diagnostics.recorder?.record('extension.toggle', { enabled });
             await diagnostics.flush('settings');
             location.reload();
         } catch (e) {
