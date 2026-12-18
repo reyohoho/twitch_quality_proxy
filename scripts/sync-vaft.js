@@ -20,6 +20,7 @@
  *   6. CLASS="twitch-trigger" counts as an ad only next to a non-live segment.
  *   7. MediaSequencer (src/core/media-sequencer.js) on the served media playlists.
  *   8. Experiment (off by default): no end-of-break reload after a clean backup.
+ *   9. Propagate playlist read failures and refresh signed URLs without probing the old CDN.
  */
 const fs = require('fs');
 const path = require('path');
@@ -157,6 +158,69 @@ function applyPlaybackSafetyPatches(code) {
         '            if (!hasMap && streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {',
         'do not restore URI-only fragments under a new map');
     return code;
+}
+
+// Keep VAFT's channel and reload state, but never block a new master on
+// another network round trip to a rendition from the previous source.
+function applyPlaylistRecoveryPatches(code) {
+    // Both playlist branches use a manually constructed Promise. The outer
+    // catch must also receive asynchronous body and processing errors.
+    const handler = '                            processAfter(response);';
+    if (code.split(handler).length !== 3) throw new Error('Expected two VAFT playlist handlers');
+    code = code.replaceAll(handler, '                            return processAfter(response);');
+
+    const fetchStart = "                url = url.trimEnd();\n                if (url.endsWith('m3u8')) {";
+    code = replaceOnce(code, fetchStart, `                url = url.trimEnd();
+                // A server can send HTTP 200 and never finish the body. Bound live playlist
+                // reads while retaining the player's own cancellation on source changes.
+                const liveMaster = url.includes('/channel/hls/') && !url.includes('picture-by-picture');
+                if ((liveMaster || StreamInfosByUrl[url]) && typeof AbortSignal !== 'undefined'
+                    && AbortSignal.timeout && AbortSignal.any) {
+                    const deadline = AbortSignal.timeout(8000);
+                    const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+                    options = { ...options, signal };
+                }
+                if (!liveMaster && (url.endsWith('m3u8') || StreamInfosByUrl[url])) {`, 'bound live playlist reads');
+    code = replaceOnce(code,
+        "                } else if (url.includes('/channel/hls/') && !url.includes('picture-by-picture')) {",
+        '                } else if (liveMaster) {', 'recognize masters without a query string');
+
+    code = replaceOnce(code, String.raw`                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && (await realFetch(streamInfo.EncodingsM3U8.match(/^https:.*\.m3u8$/m)?.[0])).status !== 200) {
+                                    // The cached encodings are dead (the stream probably restarted)
+                                    streamInfo = null;
+                                }
+                                if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
+                                    // Clear reload-pending flag from a prior stream session — without this,
+                                    // a reload triggered on the previous channel bleeds into the new channel's
+                                    // cooldown calculation, blocking legitimate end-of-break reloads.
+                                    HasTriggeredPlayerReload = false;
+                                    console.log('[AD DEBUG] New stream session — channel: ' + channelName + ', API: ' + (V2API ? 'v2' : 'v1'));
+                                    StreamInfos[channelName] = streamInfo = createStreamInfo(channelName, encodingsM3u8, parsedUrl.search);`, String.raw`                                if (!encodingsM3u8.includes('#EXT-X-STREAM-INF:')) {
+                                    resolve(new Response(encodingsM3u8));
+                                    return;
+                                }
+                                if (streamInfo?.EncodingsM3U8 !== encodingsM3u8) {
+                                    // Re-index the fresh signed URLs locally. The previous CDN can be unreachable.
+                                    if (streamInfo?.EncodingsM3U8) {
+                                        for (const old of streamInfo.EncodingsM3U8.split(/\r?\n/)) {
+                                            if (StreamInfosByUrl[old] === streamInfo) delete StreamInfosByUrl[old];
+                                        }
+                                    }
+                                    if (!streamInfo || streamInfo.LoggedOfflineTransition) {
+                                        HasTriggeredPlayerReload = false;
+                                        StreamInfos[channelName] = streamInfo = createStreamInfo(channelName, encodingsM3u8, parsedUrl.search);
+                                    } else {
+                                        streamInfo.EncodingsM3U8 = encodingsM3u8;
+                                        streamInfo.UsherParams = parsedUrl.search;
+                                        streamInfo.Urls = Object.create(null);
+                                        streamInfo.ResolutionList = [];
+                                        streamInfo.ModifiedM3U8 = null;
+                                    }`, 'replace the cached rendition probe');
+    return replaceOnce(code,
+        "                                streamInfo.ReyohohoSequencer = null;// ReYohoho: a new player instance starts its numbering afresh",
+        "                                if (!streamInfo.ModifiedM3U8) streamInfo.IsUsingModifiedM3U8 = false;\n" +
+        "                                streamInfo.ReyohohoSequencer = null;// ReYohoho: a new player instance starts its numbering afresh",
+        'drop incompatible master switch after a refresh');
 }
 
 function applyReyohohoPatches(code) {
@@ -339,7 +403,7 @@ function applyReyohohoPatches(code) {
         'media sequencer reset per master'
     );
 
-    return code;
+    return applyPlaylistRecoveryPatches(code);
 }
 
 async function main() {

@@ -177,8 +177,105 @@ async function check(userscript, stable, adblock, enabled = true, probe = { sour
     }
     worker.terminate();
 }
+// Run the actual VAFT fetch hook on top of either native fetch or Stable Live.
+async function playlistFailures(stable) {
+    const master = 'https://usher.ttvnw.net/api/v2/channel/hls/test.m3u8?fixture=1';
+    const fresh = playlistUrl.replace('live.m3u8', 'fresh.m3u8?fixture=2');
+    const manifest = url => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=640x360,CODECS="avc1.42E01E"\n' + url + '\n';
+    const calls = [];
+    let reply;
+    const ctx = vm.createContext({
+        Blob, Response, Request, Headers, TextDecoder, URL, ReadableStream, AbortController, AbortSignal,
+        DOMException, setTimeout, clearTimeout, atob, console: { log() {} },
+        AdSegmentCache: new Map(), StreamInfos: {}, StreamInfosByUrl: {},
+        AlwaysReloadPlayerOnAd: false, SkipPlayerReloadOnHevc: false, ForceAccessTokenPlayerType: '',
+        HasTriggeredPlayerReload: false,
+        sequenceM3U8: (_url, body) => body, processM3U8: async (_url, body) => body,
+        fetch: async (input, init) => {
+            const request = new Request(input, init);
+            calls.push(request.url);
+            return reply(request);
+        }
+    });
+    ctx.self = ctx;
+    if (stable) vm.runInContext(stability + '\nself.fetch = createStableLiveFetch(self.fetch);', ctx);
+    vm.runInContext(['hookWorkerFetch', 'getServerTimeFromM3u8', 'replaceServerTimeInM3u8',
+        'createStreamInfo', 'parseAttributes', 'videoCodecFamily'].map(extract).join('\n') + '\nhookWorkerFetch();', ctx);
+    for (const url of [master, playlistUrl]) {
+        reply = () => new Response(new ReadableStream({ start(c) {
+            c.enqueue(new TextEncoder().encode('#EXTM3U\n'));
+            setImmediate(() => c.error(new TypeError('playlist connection reset')));
+        }}));
+        await assert.rejects(ctx.fetch(url), /playlist connection reset/, 'body failure reaches Twitch');
+        reply = () => new Response('unavailable', { status: 503 });
+        assert.equal((await ctx.fetch(url)).status, 503);
+    }
+    reply = () => new Response(text);
+    ctx.processM3U8 = async () => { throw Error('processing failed'); };
+    await assert.rejects(ctx.fetch(playlistUrl), /processing failed/);
+    ctx.processM3U8 = async (_url, body) => body;
+    reply = () => new Response(manifest(playlistUrl));
+    assert.equal(await (await ctx.fetch(master)).text(), manifest(playlistUrl));
+    ctx.StreamInfos.test.LastPlayerReload = 1234;
+    calls.length = 0;
+    reply = request => {
+        if (request.url === playlistUrl) throw Error('stale CDN URL');
+        return new Response(manifest(fresh));
+    };
+    assert.equal(await (await ctx.fetch(master)).text(), manifest(fresh));
+    assert.deepEqual(calls, [master], 'a new master must not wait on a previous media server');
+    assert.equal(ctx.StreamInfosByUrl[playlistUrl], undefined);
+    assert.equal(ctx.StreamInfosByUrl[fresh], ctx.StreamInfos.test);
+    assert.equal(ctx.StreamInfos.test.LastPlayerReload, 1234, 'preserve the reload cooldown');
+    assert.equal(ctx.StreamInfos.test.ResolutionList.length, 1, 'replace rather than append qualities');
+    assert.equal(ctx.StreamInfos.test.ResolutionList[0].Url, fresh);
+
+    // A cached codec switch must follow the new rendition URLs, even during
+    // a break. A subsequent AVC-only master must not reuse the previous swap.
+    const enhanced = manifest(playlistUrl)
+        + '#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L93"\n'
+        + playlistUrl.replace('live.m3u8', 'hd.m3u8') + '\n';
+    const current = ctx.StreamInfos.test;
+    current.IsShowingAd = true;
+    current.IsUsingModifiedM3U8 = true;
+    reply = () => new Response(enhanced);
+    const swap = await (await ctx.fetch(master)).text();
+    assert(!swap.includes('hvc1.') && swap.includes(playlistUrl));
+    assert.equal(current.IsShowingAd, true);
+    assert.equal(current.IsUsingModifiedM3U8, true);
+    reply = () => new Response(manifest(fresh));
+    assert.equal(await (await ctx.fetch(master)).text(), manifest(fresh));
+    assert.equal(current.IsUsingModifiedM3U8, false);
+    assert.equal(current.IsShowingAd, true);
+    assert.equal(current.LastPlayerReload, 1234);
+    assert.equal(current.ResolutionList.length, 1);
+    assert.deepEqual(Object.keys(ctx.StreamInfosByUrl), [fresh]);
+
+    // Simulate HTTP 200 followed by a silent connection. Control the deadline
+    // without waiting eight seconds, and keep the original caller's abort.
+    for (const url of [master, fresh]) for (const source of ['deadline', 'player']) {
+        const timer = new AbortController(), player = new AbortController();
+        let timeout;
+        ctx.AbortSignal = {
+            timeout(ms) { timeout = ms; return timer.signal; },
+            any(signals) { return AbortSignal.any(signals); }
+        };
+        reply = req => new Response(new ReadableStream({ start(c) {
+            c.enqueue(new TextEncoder().encode('#EXTM3U\n'));
+            req.signal.addEventListener('abort', () => c.error(req.signal.reason), { once: true });
+        }}));
+        const pending = ctx.fetch(url, { signal: player.signal });
+        await new Promise(setImmediate);
+        assert.equal(timeout, 8000);
+        const error = source === 'deadline' ? 'TimeoutError' : 'AbortError';
+        (source === 'deadline' ? timer : player).abort(new DOMException(source, error));
+        await assert.rejects(pending, { name: error });
+        assert.equal(player.signal.aborted, source === 'player');
+    }
+}
 const watchdog = setTimeout(() => { console.error('Unfinished worker selfcheck'); process.exit(1); }, 10000);
 (async () => {
+    for (const stable of [false, true]) await playlistFailures(stable);
     for (const userscript of [false, true]) {
         for (const stable of [false, true]) {
             for (const adblock of [false, true]) await check(userscript, stable, adblock);

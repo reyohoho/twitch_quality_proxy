@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ReYohoho Twitch Proxy + VAFT
 // @namespace    https://github.com/reyohoho
-// @version      2.8.21
+// @version      2.8.22
 // @description  Возвращает выбор 1080p и 1440p на Twitch в России. Видео загружается напрямую с серверов Twitch.
 // @author       ReYohoho
 // @match        https://www.twitch.tv/*
@@ -474,14 +474,14 @@ function installDiagnosticHooks(source, network) {
 }
 
 try { installDiagnosticHooks('main', true);
-globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.21', platform: 'userscript' });
+globalThis.__rteDiagnostics.record('bootstrap', { version: '2.8.22', platform: 'userscript' });
 } catch (error) { console.warn('[ReYohoho] Diagnostics bootstrap unavailable:', error.name); }
 
 // ============================================
 // ReYohoho Twitch Proxy - Constants
 // ============================================
 
-const VERSION = '2.8.21';
+const VERSION = '2.8.22';
 // Distinct networks first. The protected EventLab relay terminates TLS at DDG.
 // It is a last-resort route and never gets the Twitch account cookie as an extra parameter.
 const DDG_RELAY = 'https://proxy16.eventlab.dev/';
@@ -5572,7 +5572,16 @@ function createMediaSequencer(log) {
                     return new Response(BLANK_MP4);
                 }
                 url = url.trimEnd();
-                if (url.endsWith('m3u8')) {
+                // A server can send HTTP 200 and never finish the body. Bound live playlist
+                // reads while retaining the player's own cancellation on source changes.
+                const liveMaster = url.includes('/channel/hls/') && !url.includes('picture-by-picture');
+                if ((liveMaster || StreamInfosByUrl[url]) && typeof AbortSignal !== 'undefined'
+                    && AbortSignal.timeout && AbortSignal.any) {
+                    const deadline = AbortSignal.timeout(8000);
+                    const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+                    options = { ...options, signal };
+                }
+                if (!liveMaster && (url.endsWith('m3u8') || StreamInfosByUrl[url])) {
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
@@ -5582,12 +5591,12 @@ function createMediaSequencer(log) {
                             }
                         };
                         realFetch(url, options).then(function(response) {
-                            processAfter(response);
+                            return processAfter(response);
                         })['catch'](function(err) {
                             reject(err);
                         });
                     });
-                } else if (url.includes('/channel/hls/') && !url.includes('picture-by-picture')) {
+                } else if (liveMaster) {
                     V2API = url.includes('/api/v2/');
                     const parsedUrl = new URL(url);
                     const channelName = parsedUrl.pathname.match(/([^\\/]+)(?=\\.\\w+$)/)?.[0];
@@ -5602,17 +5611,27 @@ function createMediaSequencer(log) {
                                 const encodingsM3u8 = await response.text();
                                 const serverTime = getServerTimeFromM3u8(encodingsM3u8);
                                 let streamInfo = StreamInfos[channelName];
-                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && (await realFetch(streamInfo.EncodingsM3U8.match(/^https:.*\\.m3u8$/m)?.[0])).status !== 200) {
-                                    // The cached encodings are dead (the stream probably restarted)
-                                    streamInfo = null;
+                                if (!encodingsM3u8.includes('#EXT-X-STREAM-INF:')) {
+                                    resolve(new Response(encodingsM3u8));
+                                    return;
                                 }
-                                if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
-                                    // Clear reload-pending flag from a prior stream session — without this,
-                                    // a reload triggered on the previous channel bleeds into the new channel's
-                                    // cooldown calculation, blocking legitimate end-of-break reloads.
-                                    HasTriggeredPlayerReload = false;
-                                    console.log('[AD DEBUG] New stream session — channel: ' + channelName + ', API: ' + (V2API ? 'v2' : 'v1'));
-                                    StreamInfos[channelName] = streamInfo = createStreamInfo(channelName, encodingsM3u8, parsedUrl.search);
+                                if (streamInfo?.EncodingsM3U8 !== encodingsM3u8) {
+                                    // Re-index the fresh signed URLs locally. The previous CDN can be unreachable.
+                                    if (streamInfo?.EncodingsM3U8) {
+                                        for (const old of streamInfo.EncodingsM3U8.split(/\\r?\\n/)) {
+                                            if (StreamInfosByUrl[old] === streamInfo) delete StreamInfosByUrl[old];
+                                        }
+                                    }
+                                    if (!streamInfo || streamInfo.LoggedOfflineTransition) {
+                                        HasTriggeredPlayerReload = false;
+                                        StreamInfos[channelName] = streamInfo = createStreamInfo(channelName, encodingsM3u8, parsedUrl.search);
+                                    } else {
+                                        streamInfo.EncodingsM3U8 = encodingsM3u8;
+                                        streamInfo.UsherParams = parsedUrl.search;
+                                        streamInfo.Urls = Object.create(null);
+                                        streamInfo.ResolutionList = [];
+                                        streamInfo.ModifiedM3U8 = null;
+                                    }
                                     const lines = encodingsM3u8.split(/\\r?\\n/);
                                     for (let i = 0; i < lines.length - 1; i++) {
                                         if (lines[i].startsWith('#EXT-X-STREAM-INF') && lines[i + 1].includes('.m3u8')) {
@@ -5712,6 +5731,7 @@ function createMediaSequencer(log) {
                                 // first end-of-break reload of every new channel to be blocked by
                                 // cooldown — the cooldown check treated the session-creation timestamp
                                 // as a recent reload, even though no reload had actually occurred.
+                                if (!streamInfo.ModifiedM3U8) streamInfo.IsUsingModifiedM3U8 = false;
                                 streamInfo.ReyohohoSequencer = null;// ReYohoho: a new player instance starts its numbering afresh
                                 resolve(new Response(replaceServerTimeInM3u8(streamInfo.IsUsingModifiedM3U8 ? streamInfo.ModifiedM3U8 : streamInfo.EncodingsM3U8, serverTime)));
                             } else {
@@ -5719,7 +5739,7 @@ function createMediaSequencer(log) {
                             }
                         };
                         realFetch(url, options).then(function(response) {
-                            processAfter(response);
+                            return processAfter(response);
                         })['catch'](function(err) {
                             reject(err);
                         });
